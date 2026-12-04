@@ -80,6 +80,8 @@ kepyur's `digital_replay` locks onto 8 of the ~60 C5 digital video captures (rec
 - Four at once: 2.8x real time each, 26 % of a core each, about 1.05 cores in all. No throttling showed in 7 s of wall time.
 - Per stage on one capture: resampler 44 %, sync + FFT 25 %, equalizer 16 %, block decode and colour 12 %. Block decode is about 1 ms a frame, so a full 60 fps adds about 4 % of a core per stream.
 
+The Rust decoder (`decoder/`, a port of digitalrx, which decodes these captures far better than kepyur) streams at 48 % of one M4 core per digital video stream on 191225 (`WVRX_STREAM=8192 WVRX_BENCH=8 target/release/wvrx-replay CAPTURE 65536`). Resampler 17 %, codec 7 %, equalizer 6 %, spectra 6 %, slots 5 %, the rest under 3 % each. It acquires on 400 symbols, then tracks CP timing and the carrier, so it never searches the whole buffer.
+
 Estimate: ~0.3 of an M4 core per digital video stream at full lock with one antenna, ~1.2 cores for four. That's well inside the budget, if USB transfer overhead on macOS turns out small. Not measured: analog (no captures), libusb at 320 MB/s, encoding, a sustained run of minutes.
 
 ## Architecture
