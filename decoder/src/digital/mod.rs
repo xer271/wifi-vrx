@@ -3,5 +3,7 @@
 
 pub mod consts;
 pub mod fft;
+pub mod frame;
+pub mod modes;
 pub mod resample;
 pub mod sync;
