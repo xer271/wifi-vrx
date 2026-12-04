@@ -131,47 +131,51 @@ impl<'a> Sync<'a> {
         self.set_cfo(self.cfo + self.whole_bins as f64 * FS / N as f64);
     }
 
-    /// Runs of coherent training symbols as (first symbol, first symbol after): digitalrx's rule, coherence over 0.6
-    /// for at least 10 symbols.
-    pub fn training_runs(&self) -> Vec<(usize, usize)> {
-        let nsym = self.nsym();
-        let mut cs = vec![0f32; nsym.max(1)];
-        let mut cur = [C32::new(0.0, 0.0); N];
-        let mut prev = [C32::new(0.0, 0.0); N];
-        for t in 0..nsym {
-            self.symbol(t, &mut cur);
-            if t > 0 {
-                let (mut c, mut ea, mut eb) = (C32::new(0.0, 0.0), 0f32, 0f32);
-                for b in -444..=444 {
-                    if !is_active(b) {
-                        continue;
-                    }
-                    let (a, bb) = (prev[ix(b)], cur[ix(b)]);
-                    c += bb * a.conj();
-                    ea += a.norm_sqr();
-                    eb += bb.norm_sqr();
-                }
-                cs[t - 1] = c.norm() / (ea * eb).sqrt();
-            }
-            prev = cur;
+    /// Every symbol's spectrum, with the final carrier offset.
+    pub fn spectra(&self) -> Vec<[C32; N]> {
+        let mut out = vec![[C32::new(0.0, 0.0); N]; self.nsym()];
+        for (k, sp) in out.iter_mut().enumerate() {
+            self.symbol(k, sp);
         }
-        let nc = nsym - 1;
-        let mut runs = vec![];
-        let mut t = 0;
-        while t < nc && runs.len() < MAX_RUNS {
-            if !(cs[t] > 0.6) {
-                t += 1;
+        out
+    }
+}
+
+/// Runs of coherent training symbols as (first symbol, first symbol after): digitalrx's rule, coherence over 0.6 for at
+/// least 10 symbols.
+pub fn training_runs(spec: &[[C32; N]]) -> Vec<(usize, usize)> {
+    let nsym = spec.len();
+    let mut cs = vec![0f32; nsym.max(1)];
+    for t in 1..nsym {
+        let (prev, cur) = (&spec[t - 1], &spec[t]);
+        let (mut c, mut ea, mut eb) = (C32::new(0.0, 0.0), 0f32, 0f32);
+        for b in -444..=444 {
+            if !is_active(b) {
                 continue;
             }
-            let mut j = t;
-            while j < nc && cs[j] > 0.6 {
-                j += 1;
-            }
-            if j - t >= 10 {
-                runs.push((t, j + 1));
-            }
-            t = j;
+            let (a, bb) = (prev[ix(b)], cur[ix(b)]);
+            c += bb * a.conj();
+            ea += a.norm_sqr();
+            eb += bb.norm_sqr();
         }
-        runs
+        cs[t - 1] = c.norm() / (ea * eb).sqrt();
     }
+    let nc = nsym - 1;
+    let mut runs = vec![];
+    let mut t = 0;
+    while t < nc && runs.len() < MAX_RUNS {
+        if !(cs[t] > 0.6) {
+            t += 1;
+            continue;
+        }
+        let mut j = t;
+        while j < nc && cs[j] > 0.6 {
+            j += 1;
+        }
+        if j - t >= 10 {
+            runs.push((t, j + 1));
+        }
+        t = j;
+    }
+    runs
 }

@@ -1,4 +1,4 @@
-use wvrx::digital::{codec, frame::decode_frame, modes, resample::resample, sync::Sync};
+use wvrx::digital::{codec, frame::decode_frame, modes, resample::resample, sync::{training_runs, Sync}};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -19,7 +19,8 @@ fn main() {
     let y = resample(raw);
     let t1 = Instant::now();
     let s = Sync::new(&y);
-    let runs = s.training_runs();
+    let spec = s.spectra();
+    let runs = training_runs(&spec);
     let t2 = Instant::now();
     println!(
         "samples {} start {} cfo {:.3} Hz ({:+} whole bins) cp {:.4} nsym {} runs {}",
@@ -32,13 +33,15 @@ fn main() {
         runs.len()
     );
     let mut frames = 0;
+    let mut stages = [std::time::Duration::ZERO; 4];
+    let mut t_codec = std::time::Duration::ZERO;
     for (i, &(a, b)) in runs.iter().enumerate() {
         let nxt = runs.get(i + 1).map(|r| r.0);
         let m = modes::detect(b - a, nxt.map(|n| n - a));
         if b + m.ndata > s.nsym() {
             break;
         }
-        let f = decode_frame(&s, a, b, nxt, m);
+        let f = decode_frame(&spec, a, b, nxt, m);
         let noisy = f.slots.iter().filter(|&&v| v & 0x10 != 0).count();
         println!(
             "frame {frames}: {} o0 {} rot {} hp0 {:.3} specials {:?} gap {} slots {} noisy {}",
@@ -51,7 +54,12 @@ fn main() {
             f.slots.len(),
             noisy
         );
+        for (a, b) in stages.iter_mut().zip(f.stages) {
+            *a += b;
+        }
+        let tc = Instant::now();
         let pic = codec::decode_picture(m, &f.slots, true);
+        t_codec += tc.elapsed();
         if let Some(dir) = &out {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(format!("f{frames}.slots.bin")), &f.slots).unwrap();
@@ -64,6 +72,15 @@ fn main() {
         frames += 1;
     }
     let t3 = Instant::now();
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / frames.max(1) as f64;
+    println!(
+        "ms a frame: fft {:.2} channel+equalize {:.2} trim {:.2} slots {:.2} codec {:.2}",
+        ms(stages[0]),
+        ms(stages[1]),
+        ms(stages[2]),
+        ms(stages[3]),
+        ms(t_codec)
+    );
     println!(
         "ms: resample {:.1} sync+runs {:.1} frames {:.1}",
         (t1 - t0).as_secs_f64() * 1e3,

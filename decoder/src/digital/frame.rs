@@ -2,10 +2,10 @@
 
 use super::consts::*;
 use super::modes::Mode;
-use super::sync::Sync;
 use num_complex::Complex32 as C32;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// 1/sqrt(5): 16-QAM levels at unit mean power.
 const A: f32 = 0.447_213_6;
@@ -18,6 +18,9 @@ struct Tables {
     interp_f: [f32; N],
     scr_hp: Vec<u8>,
     scr_lp: Vec<u8>,
+    cont: [bool; N],
+    /// The record bins for each scattered-pilot offset o (index o / 8; o is 4 mod 8).
+    record_bins: [Vec<i16>; 4],
 }
 
 fn spec_lfsr(first32: &str, n: usize, invert: bool) -> Vec<u8> {
@@ -52,7 +55,21 @@ fn tables() -> &'static Tables {
             interp_p[i] = p as u8;
             interp_f[i] = f.clamp(0.0, 1.0);
         }
+        let mut cont = [false; N];
+        for &c in &CONT {
+            cont[ix(c)] = true;
+        }
+        let record_bins = std::array::from_fn(|q| {
+            let o = 4 + 8 * q as i32;
+            (-443..=443)
+                .rev()
+                .filter(|&b| !record_excluded(b) && !cont[ix(b)] && pymod(b, 32) != o)
+                .map(|b| b as i16)
+                .collect()
+        });
         Tables {
+            cont,
+            record_bins,
             expj,
             interp_p,
             interp_f,
@@ -79,7 +96,7 @@ fn floordiv2(a: i32) -> i32 {
     a.div_euclid(2)
 }
 fn is_cont(b: i32) -> bool {
-    CONT.contains(&b)
+    tables().cont[ix(b)]
 }
 fn record_excluded(b: i32) -> bool {
     (-11..=3).contains(&b)
@@ -240,14 +257,8 @@ fn scattered_offset_d0(e: &[Spec]) -> i32 {
 }
 
 /// Record bins without the scattered pilots of offset o, descending.
-fn record_bins(o: i32, bins: &mut Vec<i16>) -> usize {
-    bins.clear();
-    for b in (-443..=443).rev() {
-        if !record_excluded(b) && !is_cont(b) && pymod(b, 32) != o {
-            bins.push(b as i16);
-        }
-    }
-    bins.len()
+fn record_bins(o: i32) -> &'static [i16] {
+    &tables().record_bins[(o / 8) as usize]
 }
 
 fn median(v: &mut [f32]) -> f32 {
@@ -322,10 +333,11 @@ fn is_special(pts: &[C32]) -> bool {
     c as f32 / pts.len() as f32 > 0.55
 }
 
-fn points(z: &Spec, o: i32, rot: C32, pts: &mut Vec<C32>, bins: &mut Vec<i16>) {
-    record_bins(o, bins);
+fn points(z: &Spec, o: i32, rot: C32, pts: &mut Vec<C32>) -> &'static [i16] {
+    let bins = record_bins(o);
     pts.clear();
     pts.extend(bins.iter().map(|&b| z[ix(b as i32)] * rot));
+    bins
 }
 
 pub struct FrameSlots {
@@ -337,24 +349,32 @@ pub struct FrameSlots {
     pub gap: usize,
     /// One slot per byte: bits b0..b3 in bits 0..3, bit 4 set if the slot is on a noisy bin, bit 5 if it wasn't sent.
     pub slots: Vec<u8>,
+    /// Time in each stage: FFTs, channel and equalizer, trim, slots.
+    pub stages: [Duration; 4],
 }
 
 /// The frame whose training run is symbols a..b (b the first data symbol); nxt is the next run's first symbol.
-pub fn decode_frame(s: &Sync, a: usize, b: usize, nxt: Option<usize>, m: &'static Mode) -> FrameSlots {
+/// spec: every symbol's spectrum, as Sync::spectra gives them.
+pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'static Mode) -> FrameSlots {
     let nd = m.ndata;
     let nt = b - 1 - (a + 1);
     let xi = nxt.map(|n| n - 2);
     let ecap = nd / 4 + 2;
-    let mut tr: Vec<Spec> = vec![[ZERO; N]; nt];
-    for (t, ts) in tr.iter_mut().enumerate() {
-        s.symbol(a + 1 + t, ts);
-    }
+    let mut st = [Duration::ZERO; 4];
+    let mut tm = Instant::now();
+    let mut lap = |st: &mut [Duration; 4], i: usize| {
+        let now = Instant::now();
+        st[i] += now - tm;
+        tm = now;
+    };
+    let mut tr: Vec<Spec> = spec[a + 1..a + 1 + nt].to_vec();
+    let mut e: Vec<Spec> = spec[b..b + nd].to_vec();
+    lap(&mut st, 0);
     let mut h = [ZERO; N];
     channel_from_training(&tr, &mut h);
-    let mut e: Vec<Spec> = vec![[ZERO; N]; nd];
     let mut x = [ZERO; N];
-    for (j, ej) in e.iter_mut().enumerate() {
-        s.symbol(b + j, &mut x);
+    for ej in e.iter_mut() {
+        x = *ej;
         equalize(&x, &h, ej);
     }
     let o0 = scattered_offset_d0(&e);
@@ -363,8 +383,10 @@ pub fn decode_frame(s: &Sync, a: usize, b: usize, nxt: Option<usize>, m: &'stati
         let tmp = *ts;
         equalize(&tmp, &h, ts);
     }
+    lap(&mut st, 1);
     let mut trim = [ZERO; N];
     per_bin_trim(&e, &offsets, &tr, &mut trim);
+    lap(&mut st, 2);
     for ej in e.iter_mut() {
         for k in 0..N {
             ej[k] *= trim[k];
@@ -372,9 +394,7 @@ pub fn decode_frame(s: &Sync, a: usize, b: usize, nxt: Option<usize>, m: &'stati
     }
     let mut x_off = -1;
     if let Some(xi) = xi {
-        let mut tmp = [ZERO; N];
-        s.symbol(xi, &mut tmp);
-        equalize(&tmp, &h, &mut x);
+        equalize(&spec[xi], &h, &mut x);
         for k in 0..N {
             x[k] *= trim[k];
         }
@@ -395,11 +415,10 @@ pub fn decode_frame(s: &Sync, a: usize, b: usize, nxt: Option<usize>, m: &'stati
     let q0 = if sre > sim { 0 } else { 1 };
     let (mut bestq, mut bestz) = (q0, -1f32);
     let mut pts = Vec::with_capacity(MAX_PTS);
-    let mut bins = Vec::with_capacity(MAX_PTS);
     for q in [q0, q0 + 2] {
         let (mut zeros, mut total) = (0u64, 0u64);
         for j in 5..60 {
-            points(&e[j], offsets[j], jpow(q), &mut pts, &mut bins);
+            points(&e[j], offsets[j], jpow(q), &mut pts);
             for (i, &p) in pts.iter().enumerate() {
                 let sb = slot_bits(p, i);
                 zeros += (sb & 1 == 0) as u64 + (sb & 2 == 0) as u64;
@@ -424,6 +443,7 @@ pub fn decode_frame(s: &Sync, a: usize, b: usize, nxt: Option<usize>, m: &'stati
         specials: vec![],
         gap: 0,
         slots: Vec::with_capacity((nd + 1) * MAX_PTS),
+        stages: [Duration::ZERO; 4],
     };
     let mut slot_bin: Vec<i16> = Vec::with_capacity((nd + 1) * MAX_PTS);
     let mut err = vec![0f32; N * ecap];
@@ -435,7 +455,7 @@ pub fn decode_frame(s: &Sync, a: usize, b: usize, nxt: Option<usize>, m: &'stati
             // The gap rule: each special over the mode's count leaves out a symbol's worth of slots before X.
             let extra = f.specials.len() as i32 - m.specials as i32;
             if extra > 0 {
-                f.gap = extra as usize * record_bins(pymod(o0 - 8 * nd as i32, 32), &mut bins);
+                f.gap = extra as usize * record_bins(pymod(o0 - 8 * nd as i32, 32)).len();
                 f.slots.extend(std::iter::repeat_n(0x20, f.gap));
                 slot_bin.extend(std::iter::repeat_n(0, f.gap));
             }
@@ -443,7 +463,7 @@ pub fn decode_frame(s: &Sync, a: usize, b: usize, nxt: Option<usize>, m: &'stati
                 break;
             }
         }
-        points(z, off, rot, &mut pts, &mut bins);
+        let bins = points(z, off, rot, &mut pts);
         if j < nd && is_special(&pts) {
             if f.specials.len() < 32 {
                 f.specials.push(j);
@@ -483,5 +503,7 @@ pub fn decode_frame(s: &Sync, a: usize, b: usize, nxt: Option<usize>, m: &'stati
             *sl |= 0x10;
         }
     }
+    lap(&mut st, 3);
+    f.stages = st;
     f
 }
