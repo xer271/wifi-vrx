@@ -1,6 +1,6 @@
 use super::consts::N;
 use num_complex::Complex32 as C32;
-use rustfft::{Fft as _, FftPlanner};
+use rustfft::FftPlanner;
 use std::cell::RefCell;
 use std::sync::Arc;
 

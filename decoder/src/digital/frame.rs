@@ -16,8 +16,8 @@ struct Tables {
     expj: Vec<C32>,
     interp_p: [u8; N],
     interp_f: [f32; N],
-    scr_hp: Vec<u8>,
-    scr_lp: Vec<u8>,
+    /// The scrambler's four bits for slot i of a symbol, as slot_bits lays them out.
+    scr: Vec<u8>,
     cont: [bool; N],
     /// The record bins for each scattered-pilot offset o (index o / 8; o is 4 mod 8).
     record_bins: [Vec<i16>; 4],
@@ -73,8 +73,11 @@ fn tables() -> &'static Tables {
             expj,
             interp_p,
             interp_f,
-            scr_hp: spec_lfsr("11101000110010011010010100011011", 2 * 824, false),
-            scr_lp: spec_lfsr("01000100100010110001110011101010", 2 * 824, true),
+            scr: {
+                let hp = spec_lfsr("11101000110010011010010100011011", 2 * 824, false);
+                let lp = spec_lfsr("01000100100010110001110011101010", 2 * 824, true);
+                (0..824).map(|i| hp[2 * i] | hp[2 * i + 1] << 1 | lp[2 * i] << 2 | lp[2 * i + 1] << 3).collect()
+            },
         }
     })
 }
@@ -262,9 +265,9 @@ fn record_bins(o: i32) -> &'static [i16] {
 }
 
 fn median(v: &mut [f32]) -> f32 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = v.len();
-    if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
+    let (lo, mid, _) = v.select_nth_unstable_by(n / 2, f32::total_cmp);
+    if n % 2 == 1 { *mid } else { 0.5 * (lo.iter().copied().fold(f32::MIN, f32::max) + *mid) }
 }
 
 /// Per-bin gain and phase trim: phase from the data's 4th power, its 90-degree choice from angle(mean T^2) / 2, gain
@@ -318,13 +321,9 @@ fn jpow(q: i32) -> C32 {
 }
 
 /// Hard bits of a symbol's points, descrambled, as b0 | b1 << 1 | b2 << 2 | b3 << 3.
-fn slot_bits(z: C32, i: usize) -> u8 {
-    let t = tables();
-    let (re, im) = (z.re, z.im);
-    ((re > 0.0) as u8 ^ t.scr_hp[2 * i])
-        | ((im > 0.0) as u8 ^ t.scr_hp[2 * i + 1]) << 1
-        | ((re.abs() > 1.5 * A) as u8 ^ t.scr_lp[2 * i]) << 2
-        | ((im.abs() > 1.5 * A) as u8 ^ t.scr_lp[2 * i + 1]) << 3
+fn slot_bits(z: C32, scr: u8) -> u8 {
+    ((z.re > 0.0) as u8 | ((z.im > 0.0) as u8) << 1 | ((z.re.abs() > 1.5 * A) as u8) << 2 | ((z.im.abs() > 1.5 * A) as u8) << 3)
+        ^ scr
 }
 
 /// A special symbol (a copy of T) has nearly all points with large |I| and small |Q|.
@@ -419,8 +418,8 @@ pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'
         let (mut zeros, mut total) = (0u64, 0u64);
         for j in 5..60 {
             points(&e[j], offsets[j], jpow(q), &mut pts);
-            for (i, &p) in pts.iter().enumerate() {
-                let sb = slot_bits(p, i);
+            for (&p, &scr) in pts.iter().zip(&tables().scr) {
+                let sb = slot_bits(p, scr);
                 zeros += (sb & 1 == 0) as u64 + (sb & 2 == 0) as u64;
             }
             total += 2 * pts.len() as u64;
@@ -483,10 +482,9 @@ pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'
             }
         }
         entry += 1;
-        for (i, &p) in pts.iter().enumerate() {
-            f.slots.push(slot_bits(p, i));
-            slot_bin.push(bins[i]);
-        }
+        let scr = &tables().scr;
+        f.slots.extend(pts.iter().zip(scr).map(|(&p, &sc)| slot_bits(p, sc)));
+        slot_bin.extend_from_slice(bins);
     }
     let mut med = [0f32; N];
     let mut meds = vec![];
