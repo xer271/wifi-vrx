@@ -57,7 +57,7 @@ Use kepyur's native C++ (`native/dsp`, `native/dsp/digital`, `native/radio`) dir
 
 ## Building kepyur on macOS (done 2026-12-03, no hardware)
 
-kepyur at `2c27910` builds on the M4 with Homebrew `cmake`, `ninja`, `libusb` and `mipsel-linux-gnu-binutils` (found on PATH, no flag needed). libusb, devourer and wifi-sdr build unchanged. kepyur needed two macOS fixes, in [patches/kepyur-macos.patch](../patches/kepyur-macos.patch): no-op core pinning, and QoS user-interactive instead of per-thread nice.
+kepyur at `2c27910` builds on the M4 with the Homebrew packages in the [Brewfile](../Brewfile) (`brew bundle`; the MIPS binutils are found on PATH, no flag needed). libusb, devourer and wifi-sdr build unchanged. kepyur needed two macOS fixes, in [patches/kepyur-macos.patch](../patches/kepyur-macos.patch): no-op core pinning, and QoS user-interactive instead of per-thread nice.
 
 ```sh
 git clone https://github.com/gilankpam/kepyur && cd kepyur
