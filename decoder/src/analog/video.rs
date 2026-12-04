@@ -23,6 +23,13 @@ pub struct Standard {
     pub porch: (f64, f64),
     /// Colour subcarrier; None to decode grey.
     pub fsc: Option<f64>,
+    pub lines_per_frame: usize,
+}
+
+impl Standard {
+    pub fn field_rate(&self) -> f64 {
+        FS / self.line / (self.lines_per_frame as f64 / 2.0)
+    }
 }
 
 pub const NTSC: Standard = Standard {
@@ -35,6 +42,7 @@ pub const NTSC: Standard = Standard {
     sync: 0.4,
     porch: (5.4, 5.4 + 10.0 / 3.579_545),
     fsc: Some(3_579_545.45),
+    lines_per_frame: 525,
 };
 
 pub const PAL: Standard = Standard {
@@ -47,6 +55,7 @@ pub const PAL: Standard = Standard {
     sync: 0.3 / 0.7,
     porch: (5.6, 5.6 + 10.0 / 4.433_619),
     fsc: None,
+    lines_per_frame: 625,
 };
 
 pub const WIDTH: usize = 720;
@@ -129,6 +138,10 @@ impl Decoder {
             lock: None,
             stats: Stats::default(),
         }
+    }
+
+    pub fn locked(&self) -> bool {
+        self.lock.is_some()
     }
 
     pub fn push(&mut self, x: &[f32], out: &mut Vec<Field>) {

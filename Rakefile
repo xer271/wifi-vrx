@@ -15,6 +15,24 @@ task :test do
   sh "cargo", "test", "--release"
 end
 
+desc "Build wvrx-iq, the adapter's IQ source (wifi-sdr, GPL-2.0), into target/iqsrc"
+task :iq do
+  sh "cmake", "-S", "iqsrc", "-B", "target/iqsrc", "-G", "Ninja"
+  sh "ninja", "-C", "target/iqsrc", "wvrx-iq"
+end
+
+FFPLAY = %w[ffplay -loglevel warning -f rawvideo -pixel_format yuv422p -video_size 720x480 -framerate 59.94 -i -].freeze
+
+desc "Watch analog live: rake live[5800] (MHz; ARGS='--gain 40' etc. go to wvrx-iq)"
+task :live, [:mhz] => %i[build iq] do |_, a|
+  sh "target/iqsrc/wvrx-iq --freq #{a.fetch(:mhz, 5800)} #{ENV['ARGS']} | target/release/wvrx-live | #{FFPLAY.join(' ')}"
+end
+
+desc "Watch a capture as if live: rake replay[path/to/capture.bin]"
+task :replay, [:capture] => :build do |_, a|
+  sh "target/release/wvrx-iq-replay #{a.fetch(:capture)} --loop | target/release/wvrx-live | #{FFPLAY.join(' ')}"
+end
+
 FPV = File.expand_path(ENV.fetch("FPV", ".."), __dir__)
 P4VRX = ENV.fetch("P4VRX", "#{FPV}/p4vrx")
 CAPTURES = ENV.fetch("DIGITAL_CAPTURES", "#{FPV}/reference-captures")
