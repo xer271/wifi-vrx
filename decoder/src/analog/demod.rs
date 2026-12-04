@@ -45,87 +45,116 @@ fn atan2(y: f32, x: f32) -> f32 {
     if y < 0.0 { -p } else { p }
 }
 
+/// 40 to 20 MS/s, for captures taken at 40 (the adapter can stream at 20 directly).
+pub struct Halfband {
+    h: Vec<f32>,
+    x: Vec<C32>,
+}
+
+impl Default for Halfband {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Halfband {
+    pub fn new() -> Self {
+        Halfband { h: kaiser_sinc(HB, 0.25, 7.0), x: vec![] }
+    }
+
+    pub fn push(&mut self, raw: &[C32], out: &mut Vec<C32>) {
+        self.x.extend_from_slice(raw);
+        if self.x.len() < HB {
+            return;
+        }
+        let n = (self.x.len() - (HB - 1)) / 2;
+        let h = &self.h;
+        out.extend((0..n).map(|m| {
+            let w = &self.x[2 * m..2 * m + HB];
+            // Even offsets from the centre (but the centre) are zero in a halfband.
+            let mut acc = w[HB / 2] * h[HB / 2];
+            for k in (0..HB / 2).step_by(2) {
+                acc += (w[k] + w[HB - 1 - k]) * h[k];
+            }
+            acc
+        }));
+        self.x.drain(..2 * n);
+    }
+}
+
 pub struct Demod {
-    decimate: bool,
-    hb: Vec<f32>,
     lp: Vec<f32>,
     dc: C32,
-    /// Input not yet through the halfband, and its parity; discriminator output not yet through the low-pass.
-    x: Vec<C32>,
-    f: Vec<f32>,
     prev: C32,
+    /// Discriminator output with LP - 1 samples of history in front.
+    f: Vec<f32>,
+    dr: Vec<f32>,
+    di: Vec<f32>,
+}
+
+impl Default for Demod {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Demod {
-    /// fs_in: 20e6, or 40e6 (halved first).
-    pub fn new(fs_in: f64) -> Self {
+    pub fn new() -> Self {
         Demod {
-            decimate: fs_in > 30e6,
-            hb: kaiser_sinc(HB, 0.25, 7.0),
             lp: kaiser_sinc(LP, LP_CUT / FS, 6.0),
             dc: C32::new(0.0, 0.0),
-            x: vec![],
-            f: vec![0.0; LP - 1],
             prev: C32::new(1.0, 0.0),
+            f: vec![0.0; LP - 1],
+            dr: vec![],
+            di: vec![],
         }
     }
 
-    /// Appends the discriminator output, in MHz at 20 MS/s, for the samples `raw` completes.
-    pub fn push(&mut self, raw: &[C32], out: &mut Vec<f32>) {
-        if raw.is_empty() {
+    /// Appends the discriminator output, in MHz, for 20 MS/s IQ.
+    pub fn push(&mut self, z: &[C32], out: &mut Vec<f32>) {
+        let n = z.len();
+        if n == 0 {
             return;
         }
         // The front end's DC offset moves slowly; follow it block by block.
-        let mean = raw.iter().sum::<C32>() / raw.len() as f32;
-        let a = (raw.len() as f32 / 65536.0).min(1.0);
-        self.dc += (mean - self.dc) * a;
+        let mean = z.iter().sum::<C32>() / n as f32;
+        self.dc += (mean - self.dc) * (n as f32 / 65536.0).min(1.0);
         let dc = self.dc;
-        let z: Vec<C32> = if self.decimate {
-            self.x.extend(raw.iter().map(|v| v - dc));
-            let n = (self.x.len() - (HB - 1)) / 2;
-            let h = &self.hb;
-            let y = (0..n)
-                .map(|m| {
-                    let w = &self.x[2 * m..2 * m + HB];
-                    // Odd taps (but the centre) are zero in a halfband.
-                    let mut acc = w[HB / 2] * h[HB / 2];
-                    for k in (0..HB / 2).step_by(2) {
-                        acc += (w[k] + w[HB - 1 - k]) * h[k];
-                    }
-                    acc
-                })
-                .collect();
-            self.x.drain(..2 * n);
-            y
-        } else {
-            raw.iter().map(|v| v - dc).collect()
-        };
-        let base = self.f.len();
-        self.f.reserve(z.len());
-        let k = 1.0 / (2.0 * std::f32::consts::PI) * (FS / 1e6) as f32;
+        // Each step as one complex product, then the angles in a separate pass that vectorises.
+        self.dr.resize(n, 0.0);
+        self.di.resize(n, 0.0);
         let mut prev = self.prev;
-        for &v in &z {
+        for (k, &v) in z.iter().enumerate() {
+            let v = v - dc;
             let d = v * prev.conj();
-            self.f.push(atan2(d.im, d.re) * k);
+            self.dr[k] = d.re;
+            self.di[k] = d.im;
             prev = v;
         }
         self.prev = prev;
-        let n = self.f.len() - base;
-        out.reserve(n);
-        let lp = &self.lp;
-        for m in 0..n {
-            let w = &self.f[m..m + LP];
-            let mut acc = [0f32; 4];
-            for c in 0..LP / 4 {
-                for l in 0..4 {
-                    acc[l] = w[4 * c + l].mul_add(lp[4 * c + l], acc[l]);
+        let base = self.f.len();
+        self.f.resize(base + n, 0.0);
+        let k = (FS / 1e6) as f32 / (2.0 * std::f32::consts::PI);
+        for ((o, &y), &x) in self.f[base..].iter_mut().zip(&self.di).zip(&self.dr) {
+            *o = atan2(y, x) * k;
+        }
+        // The low-pass eight outputs at a time, one tap across all eight per step.
+        let o0 = out.len();
+        out.resize(o0 + n, 0.0);
+        let (f, lp, dst) = (&self.f[..], &self.lp[..], &mut out[o0..]);
+        let full = n / 8 * 8;
+        for m in (0..full).step_by(8) {
+            let mut acc = [0f32; 8];
+            for (t, &c) in lp.iter().enumerate() {
+                let w = &f[m + t..m + t + 8];
+                for l in 0..8 {
+                    acc[l] = w[l].mul_add(c, acc[l]);
                 }
             }
-            let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
-            for j in LP / 4 * 4..LP {
-                s = w[j].mul_add(lp[j], s);
-            }
-            out.push(s);
+            dst[m..m + 8].copy_from_slice(&acc);
+        }
+        for m in full..n {
+            dst[m] = lp.iter().zip(&f[m..m + LP]).map(|(c, x)| c * x).sum();
         }
         self.f.drain(..n);
     }
@@ -153,10 +182,12 @@ mod tests {
                 C32::new(p.cos() as f32 * 50.0, p.sin() as f32 * 50.0)
             })
             .collect();
-        let mut d = Demod::new(40e6);
-        let mut out = vec![];
+        let (mut hb, mut d) = (Halfband::new(), Demod::new());
+        let (mut z, mut out) = (vec![], vec![]);
         for c in raw.chunks(4096) {
-            d.push(c, &mut out);
+            z.clear();
+            hb.push(c, &mut z);
+            d.push(&z, &mut out);
         }
         assert!(out.len() > 19_000);
         assert!(out[1000..].iter().all(|v| (v - 1.5).abs() < 1e-3), "{}", out[1000]);

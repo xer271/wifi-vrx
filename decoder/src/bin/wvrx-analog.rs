@@ -1,23 +1,36 @@
 //! Decode an analog capture to fields. WVRX_BENCH=N repeats the decode N times and prints the best time of each
 //! stage as a share of one core.
 
-use wvrx::analog::{demod::Demod, video};
+use wvrx::analog::{
+    demod::{Demod, Halfband},
+    video,
+};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn decode(raw: &[num_complex::Complex32], fs: f64, out: Option<&Path>, verbose: bool) -> [Duration; 2] {
-    let (mut dm, mut dec) = (Demod::new(fs), video::Decoder::new());
-    let (mut f, mut fields) = (vec![], vec![]);
-    let mut t = [Duration::ZERO; 2];
+/// Times the halfband (only for 40 MS/s captures), the demod and the video decoder.
+fn decode(raw: &[num_complex::Complex32], fs: f64, out: Option<&Path>, verbose: bool) -> [Duration; 3] {
+    let (mut hb, mut dm, mut dec) = (Halfband::new(), Demod::new(), video::Decoder::new());
+    let (mut z, mut f, mut fields) = (vec![], vec![], vec![]);
+    let mut t = [Duration::ZERO; 3];
     let mut n = 0;
     for c in raw.chunks(8192) {
         let t0 = Instant::now();
-        f.clear();
-        dm.push(c, &mut f);
+        let z: &[_] = if fs > 30e6 {
+            z.clear();
+            hb.push(c, &mut z);
+            &z
+        } else {
+            c
+        };
         let t1 = Instant::now();
+        f.clear();
+        dm.push(z, &mut f);
+        let t2 = Instant::now();
         dec.push(&f, &mut fields);
         t[0] += t1 - t0;
-        t[1] += t1.elapsed();
+        t[1] += t2 - t1;
+        t[2] += t2.elapsed();
         for fl in fields.drain(..) {
             if verbose {
                 println!("field {n}: {} parity {} locked {}/{}", fl.std.name, fl.parity, fl.locked, fl.std.lines);
@@ -61,5 +74,11 @@ fn main() {
         }
     }
     let pct = |d: Duration| d.as_secs_f64() / (raw.len() as f64 / fs) * 100.0;
-    println!("% of a core: demod {:.1}, video {:.1} | total {:.1}", pct(best[0]), pct(best[1]), pct(best[0] + best[1]));
+    println!(
+        "% of a core: halfband {:.1}, demod {:.1}, video {:.1} | at 20 MS/s {:.1}",
+        pct(best[0]),
+        pct(best[1]),
+        pct(best[2]),
+        pct(best[1] + best[2])
+    );
 }
