@@ -55,6 +55,23 @@ Use kepyur's native C++ (`native/dsp`, `native/dsp/digital`, `native/radio`) dir
   - wifi-sdr assembles its on-chip programs with `mipsel-linux-gnu` binutils. On macOS, use Homebrew `llvm` (its `llvm-mc` has the MIPS target) or commit the generated blobs.
   - A headless binary: control in as JSON lines on stdin (scan, watch, gain), status JSON out on stderr, frames out on stdout. `kp_live` is most of this already.
 
+## Building kepyur on macOS (done 2026-12-03, no hardware)
+
+kepyur at `2c27910` builds on the M4 with Homebrew `cmake`, `ninja`, `libusb` and `mipsel-linux-gnu-binutils` (found on PATH, no flag needed). libusb, devourer and wifi-sdr build unchanged. kepyur needed two macOS fixes, in [patches/kepyur-macos.patch](../patches/kepyur-macos.patch): no-op core pinning, and QoS user-interactive instead of per-thread nice.
+
+```sh
+git clone https://github.com/gilankpam/kepyur && cd kepyur
+git submodule update --init third_party/libusb third_party/wifi-sdr
+git -C third_party/wifi-sdr submodule update --init external/devourer
+git apply ../wifi-vrx/patches/kepyur-macos.patch
+cmake -S native -B build/desktop -G Ninja -DKEPYUR_RADIO=ON -DCMAKE_BUILD_TYPE=Release
+ninja -C build/desktop kp_replay digital_replay kp_live kp_sim wsdr_usbmode
+```
+
+- The combiner and picture tests pass. `radio_unit` doesn't compile on macOS (it tests Linux affinity).
+- kepyur's recordings aren't public, so decoding hasn't been tested end to end. The first `kp_live --record` from a T3U Plus will be the test input.
+- A C5 capture (191225, 0.2 s, 7-bit) didn't lock in `digital_replay`. That was expected: it's a different front end with a narrow filter.
+
 ## Architecture
 
 ```mermaid
