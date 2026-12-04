@@ -1,9 +1,11 @@
 //! Decode a digital video capture. WVRX_BENCH=N repeats the decode N times and prints each stage's best time as a share
-//! of one core (ms of CPU per second of signal / 10).
+//! of one core (ms of CPU per second of signal / 10). WVRX_STREAM=N runs the streaming decoder, N samples at a
+//! time.
 
 use wvrx::digital::{
     codec,
-    frame::decode_frame,
+    frame::{FrameSlots, decode_frame},
+    stream::Decoder,
     modes,
     resample::resample,
     sync::{Sync, training_runs},
@@ -56,33 +58,60 @@ fn decode(raw: &[C32], out: Option<&Path>, verbose: bool) -> [Duration; 9] {
         tm = Instant::now();
         let pic = codec::decode_picture(m, &f.slots, true);
         lap(&mut t, 8, &mut tm);
-        if verbose {
-            let noisy = f.slots.iter().filter(|&&v| v & 0x10 != 0).count();
-            println!(
-                "frame {frames}: {} o0 {} rot {} hp0 {:.3} specials {:?} gap {} slots {} noisy {}",
-                m.name,
-                f.o0,
-                f.rot,
-                f.hp_zero_fraction,
-                f.specials,
-                f.gap,
-                f.slots.len(),
-                noisy
-            );
-        }
-        if let Some(dir) = out {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join(format!("f{frames}.slots.bin")), &f.slots).unwrap();
-            let le = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-            std::fs::write(dir.join(format!("f{frames}.Y.bin")), le(&pic.y)).unwrap();
-            std::fs::write(dir.join(format!("f{frames}.Cb.bin")), le(&pic.cb)).unwrap();
-            std::fs::write(dir.join(format!("f{frames}.Cr.bin")), le(&pic.cr)).unwrap();
-            let width = if m.wide { pic.width * 16 / 12 } else { pic.width };
-            write_ppm(&dir.join(format!("f{frames}.ppm")), &pic, width);
-        }
+        emit(frames, &f, &pic, out, verbose);
         frames += 1;
     }
     t
+}
+
+fn emit(frames: usize, f: &FrameSlots, pic: &codec::Picture, out: Option<&Path>, verbose: bool) {
+    let m = f.mode;
+    if verbose {
+        let noisy = f.slots.iter().filter(|&&v| v & 0x10 != 0).count();
+        println!(
+            "frame {frames}: {} o0 {} rot {} hp0 {:.3} specials {:?} gap {} slots {} noisy {}",
+            m.name,
+            f.o0,
+            f.rot,
+            f.hp_zero_fraction,
+            f.specials,
+            f.gap,
+            f.slots.len(),
+            noisy
+        );
+    }
+    if let Some(dir) = out {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("f{frames}.slots.bin")), &f.slots).unwrap();
+        let le = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        std::fs::write(dir.join(format!("f{frames}.Y.bin")), le(&pic.y)).unwrap();
+        std::fs::write(dir.join(format!("f{frames}.Cb.bin")), le(&pic.cb)).unwrap();
+        std::fs::write(dir.join(format!("f{frames}.Cr.bin")), le(&pic.cr)).unwrap();
+        let width = if m.wide { pic.width * 16 / 12 } else { pic.width };
+        write_ppm(&dir.join(format!("f{frames}.ppm")), pic, width);
+    }
+}
+
+/// The same through the streaming decoder, fed `chunk` raw samples at a time.
+fn decode_stream(raw: &[C32], chunk: usize, out: Option<&Path>, verbose: bool) -> [Duration; 9] {
+    let mut d = Decoder::new();
+    let mut frames = vec![];
+    let mut n = 0;
+    for c in raw.chunks(chunk).map(Some).chain([None]) {
+        match c {
+            Some(c) => d.push(c, &mut frames),
+            None => d.finish(&mut frames),
+        }
+        for f in frames.drain(..) {
+            emit(n, &f.slots, &f.picture, out, verbose);
+            n += 1;
+        }
+    }
+    if verbose {
+        let (cfo, whole) = d.locked().unwrap_or((0.0, 0));
+        println!("stream: chunk {chunk} locks {} cfo {cfo:.3} Hz ({whole:+} whole bins) frames {n}", d.locks);
+    }
+    d.stages
 }
 
 fn main() {
@@ -99,9 +128,13 @@ fn main() {
     });
     let raw = &raw[skip.min(raw.len())..];
     let reps: usize = std::env::var("WVRX_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut best = decode(raw, out.as_deref(), true);
+    let chunk: usize = std::env::var("WVRX_STREAM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let run = |out: Option<&Path>, verbose: bool| {
+        if chunk > 0 { decode_stream(raw, chunk, out, verbose) } else { decode(raw, out, verbose) }
+    };
+    let mut best = run(out.as_deref(), true);
     for _ in 0..reps {
-        let t = decode(raw, None, false);
+        let t = run(None, false);
         for (b, v) in best.iter_mut().zip(t) {
             *b = (*b).min(v);
         }

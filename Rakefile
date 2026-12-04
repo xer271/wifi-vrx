@@ -20,7 +20,7 @@ P4VRX = ENV.fetch("P4VRX", "#{FPV}/p4vrx")
 CAPTURES = ENV.fetch("DIGITAL_CAPTURES", "#{FPV}/reference-captures")
 CHECK_CAPTURES = %w[iq-R8-20261118-191442 iq-20261104-191225.0 iq-R8-20261118-195448].freeze
 
-desc "Decode C5 captures with p4vrx's digitalrx_host and wvrx-replay; slots must agree to 1 in 10,000"
+desc "Decode C5 captures with p4vrx's digitalrx_host and wvrx-replay; batch slots must agree to 1 in 10,000; the stream may lose a frame and have up to 10 % more noisy slots"
 task check: :build do
   require "json"
   require "tmpdir"
@@ -48,6 +48,24 @@ task check: :build do
     puts format("%s: %d frames, slots %d of %d differ (%.4f %%), picture bytes %d of %d differ",
                 name, frames, sd || 0, sn || 0, 100.0 * (sd || 0) / [sn || 1, 1].max, pd || 0, pn || 0)
     failed ||= frames.zero? || (sd || 0) > (sn || 0) / 10_000
+
+    # The stream acquires on its first symbols and tracks from there, so its timing and carrier differ a little and
+    # on these noisy captures the errors land elsewhere; judge it by its noisy slots against the reference frames.
+    stream_dir = "#{root}/#{name}/stream"
+    rm_rf stream_dir, verbose: false
+    mkdir_p stream_dir, verbose: false
+    sh({ "WVRX_STREAM" => "8192" }, "target/release/wvrx-replay", "#{prefix}.bin", skip.to_s, stream_dir, out: File::NULL)
+    noisy = ->(x) { x.each_byte.count { |v| v & 0x10 != 0 } }
+    refs = Dir["#{ref_dir}/f*.slots.bin"].map { |f| File.binread(f) }
+    got = Dir["#{stream_dir}/f*.slots.bin"].map { |f| File.binread(f) }
+    rn = gn = 0
+    got.each do |g|
+      r = refs.select { |x| x.bytesize == g.bytesize }.min_by { |x| (0...x.bytesize).step(97).count { |i| x.getbyte(i) != g.getbyte(i) } }
+      rn += r ? noisy[r] : g.bytesize
+      gn += noisy[g]
+    end
+    puts format("%s stream: %d of %d frames, noisy slots %d against digitalrx's %d", name, got.size, frames, gn, rn)
+    failed ||= got.size < frames - 1 || gn > rn * 1.1
   end
   abort "slots disagree with digitalrx" if failed
 end
