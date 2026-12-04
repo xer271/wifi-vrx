@@ -2,6 +2,7 @@
 // wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
 //
 //   wvrx-iq --freq 5800 [--rate 20|40] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S]
+//   wvrx-iq --list
 //
 // stdout: frames of a 40-byte header (AVIQ, u16 version 1, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
 // f64 shift_hz; little-endian) and then the samples as int16 I, Q (the 12-bit values, unscaled). flags bit 0: a
@@ -10,6 +11,7 @@
 // stdin, one command a line: "freq MHZ", "gain DB", "agc", "rate 20|40". stderr: a JSON status line a second.
 //
 // The sink runs on libusb's event thread and only copies; unpacking and writing happen on the main thread.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,7 +25,10 @@
 #include <unistd.h>
 #include <vector>
 
+#include <libusb.h>
+
 #include "receiver.h"
+#include "usbmode.h"
 #include "stream88xx.h"
 #include "stream_cu.h"
 
@@ -106,6 +111,61 @@ void control(Receiver &rx) {
   }
 }
 
+struct Adapter {
+  int bus;
+  std::string port;
+  bool superspeed;
+};
+
+std::vector<Adapter> adapters() {
+  std::vector<Adapter> out;
+  libusb_context *ctx = nullptr;
+  if (libusb_init(&ctx) != 0)
+    return out;
+  libusb_device **list = nullptr;
+  const ssize_t n = libusb_get_device_list(ctx, &list);
+  for (ssize_t i = 0; i < n; i++) {
+    libusb_device_descriptor dd{};
+    if (libusb_get_device_descriptor(list[i], &dd) != 0 || realtek_pid(dd.idVendor, dd.idProduct) != kPid8812bu)
+      continue;
+    uint8_t ports[8];
+    const int np = libusb_get_port_numbers(list[i], ports, sizeof ports);
+    std::string path;
+    for (int k = 0; k < np; k++)
+      path += (k ? "." : "") + std::to_string(ports[k]);
+    out.push_back({libusb_get_bus_number(list[i]), path, libusb_get_device_speed(list[i]) >= LIBUSB_SPEED_SUPER});
+  }
+  libusb_free_device_list(list, 1);
+  libusb_exit(ctx);
+  return out;
+}
+
+// The adapter to use, switched to USB 3 first: a cold-plugged one enumerates at USB 2, too slow for 20 MS/s.
+bool pick(int &bus, std::string &port) {
+  auto match = [&](const Adapter &a) { return (bus < 0 || a.bus == bus) && (port.empty() || a.port == port); };
+  for (int tries = 0; tries < 2; tries++) {
+    const auto all = adapters();
+    const auto it = std::find_if(all.begin(), all.end(), match);
+    if (it == all.end())
+      return false;
+    bus = it->bus;
+    port = it->port;
+    if (it->superspeed)
+      return true;
+    std::string why;
+    const Usb3Switch r = request_usb3(kPid8812bu, bus, port, &why);
+    std::fprintf(stderr, "{\"ev\":\"usb3\",\"bus\":%d,\"port\":\"%s\",\"result\":\"%s\",\"detail\":\"%s\"}\n", bus,
+                 port.c_str(), usb3_switch_name(r), why.c_str());
+    if (r != Usb3Switch::Requested)
+      return true;
+    // It re-enumerates, possibly on another bus; find it again by any address.
+    bus = -1;
+    port.clear();
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+  }
+  return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -129,15 +189,24 @@ int main(int argc, char **argv) {
     else if (k == "--bus") bus = std::atoi(v), i++;
     else if (k == "--port") port = v, i++;
     else if (k == "--seconds") seconds = std::strtod(v, nullptr), i++;
+    else if (k == "--list") {
+      for (const auto &a : adapters())
+        std::printf("bus %d port %s usb %d\n", a.bus, a.port.c_str(), a.superspeed ? 3 : 2);
+      return 0;
+    }
     else {
       std::fprintf(stderr, "usage: wvrx-iq --freq MHZ [--rate 20|40] [--gain DB | --agc] [--path a|b] [--bus N --port P] "
-                           "[--seconds S]\n");
+                           "[--seconds S] | --list\n");
       return 2;
     }
   }
   if (isatty(1)) {
     std::fprintf(stderr, "wvrx-iq writes binary IQ; pipe it into wvrx-live\n");
     return 2;
+  }
+  if (!pick(bus, port)) {
+    std::fprintf(stderr, "{\"ev\":\"open\",\"ok\":0,\"error\":\"adapter not found\"}\n");
+    return 3;
   }
   Receiver rx(std::make_shared<Logger>());
   try {
