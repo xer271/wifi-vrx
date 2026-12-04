@@ -36,6 +36,13 @@ fn taps() -> Vec<f32> {
     h.iter().map(|v| (v / sum * UP as f64) as f32).collect()
 }
 
+const L: usize = 8;
+
+fn hsum(a: [f32; L]) -> f32 {
+    let h: [f32; 4] = std::array::from_fn(|i| a[i] + a[i + 4]);
+    (h[0] + h[2]) + (h[1] + h[3])
+}
+
 pub fn resample(raw: &[C32]) -> Vec<C32> {
     let n = raw.len();
     let refl = |k: isize| -> usize {
@@ -52,16 +59,22 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
     for k in -DC_HALF..DC_HALF {
         s += raw[refl(k)];
     }
+    let dc = DC_HALF as usize;
     for k in 0..n {
         xr[k] = raw[k].re * 0.5 - s.re / 4096.0;
         xi[k] = raw[k].im * 0.5 - s.im / 4096.0;
-        let k = k as isize;
-        s += raw[refl(k + DC_HALF)] - raw[refl(k - DC_HALF)];
+        // Only the ends reflect; the bounds checks and branches in refl cost more than the sum itself.
+        s += if k >= dc && k + dc < n {
+            raw[k + dc] - raw[k - dc]
+        } else {
+            let k = k as isize;
+            raw[refl(k + DC_HALF)] - raw[refl(k - DC_HALF)]
+        };
     }
     let h = taps();
     // Per phase p = (t + HALF) % UP, the taps in the order of ascending input index, zero-padded at the front to
-    // TAPS, a multiple of 4, so each sum runs four lanes wide.
-    const TAPS: usize = ((2 * HALF) / UP + 1).next_multiple_of(4);
+    // TAPS, a multiple of L.
+    const TAPS: usize = ((2 * HALF) / UP + 1).next_multiple_of(L);
     let phases: Vec<[f32; TAPS]> = (0..UP)
         .map(|p| {
             let np = (2 * HALF - p) / UP + 1;
@@ -86,7 +99,7 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
         }
         acc
     };
-    // Outputs whose whole span lies inside the input go four at a time; the few at each end one by one.
+    // Outputs whose whole span lies inside the input run L lanes wide; the few at each end one by one.
     let first = ((TAPS - 1) * UP).saturating_sub(HALF).div_ceil(DOWN).max(HALF.div_ceil(DOWN));
     let mut last = first;
     while last < nout && (last * DOWN + HALF) / UP < n {
@@ -100,18 +113,15 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
         let i0 = (t + HALF) / UP + 1 - TAPS;
         let tp = &phases[(t + HALF) % UP];
         let (sr, si) = (&xr[i0..i0 + TAPS], &xi[i0..i0 + TAPS]);
-        let (mut ar, mut ai) = ([0f32; 4], [0f32; 4]);
-        for c in 0..TAPS / 4 {
-            for l in 0..4 {
-                ar[l] += sr[4 * c + l] * tp[4 * c + l];
-                ai[l] += si[4 * c + l] * tp[4 * c + l];
+        // Eight independent sums per component keep the FMA pipes busy instead of waiting on one chain.
+        let (mut ar, mut ai) = ([0f32; L], [0f32; L]);
+        for c in 0..TAPS / L {
+            for l in 0..L {
+                ar[l] = sr[L * c + l].mul_add(tp[L * c + l], ar[l]);
+                ai[l] = si[L * c + l].mul_add(tp[L * c + l], ai[l]);
             }
         }
-        y[m] = C32::new((ar[0] + ar[1]) + (ar[2] + ar[3]), (ai[0] + ai[1]) + (ai[2] + ai[3]));
-    }
-    let m = last;
-    for mm in m..last {
-        y[mm] = slow(mm);
+        y[m] = C32::new(hsum(ar), hsum(ai));
     }
     y
 }
