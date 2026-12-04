@@ -1,4 +1,4 @@
-use wvrx::digital::{frame::decode_frame, modes, resample::resample, sync::Sync};
+use wvrx::digital::{codec, frame::decode_frame, modes, resample::resample, sync::Sync};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -51,9 +51,15 @@ fn main() {
             f.slots.len(),
             noisy
         );
+        let pic = codec::decode_picture(m, &f.slots, true);
         if let Some(dir) = &out {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(format!("f{frames}.slots.bin")), &f.slots).unwrap();
+            let le = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            std::fs::write(dir.join(format!("f{frames}.Y.bin")), le(&pic.y)).unwrap();
+            std::fs::write(dir.join(format!("f{frames}.Cb.bin")), le(&pic.cb)).unwrap();
+            std::fs::write(dir.join(format!("f{frames}.Cr.bin")), le(&pic.cr)).unwrap();
+            write_ppm(&dir.join(format!("f{frames}.ppm")), &pic, if m.wide { pic.width * 16 / 12 } else { pic.width });
         }
         frames += 1;
     }
@@ -64,4 +70,22 @@ fn main() {
         (t2 - t1).as_secs_f64() * 1e3,
         (t3 - t2).as_secs_f64() * 1e3
     );
+}
+
+fn write_ppm(path: &std::path::Path, p: &codec::Picture, width: usize) {
+    let cw = p.width / 2;
+    let mut data = format!("P6\n{} {}\n255\n", width, p.height).into_bytes();
+    let mut row = vec![0u8; 3 * width];
+    for y in 0..p.height {
+        codec::row_rgb(
+            &p.y[y * p.width..(y + 1) * p.width],
+            &p.cb[y * cw..(y + 1) * cw],
+            &p.cr[y * cw..(y + 1) * cw],
+            p.width,
+            &mut row,
+            width,
+        );
+        data.extend_from_slice(&row);
+    }
+    std::fs::write(path, data).unwrap();
 }
