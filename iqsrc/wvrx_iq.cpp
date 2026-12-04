@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
+//
+//   wvrx-iq --freq 5800 [--rate 20|40] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S]
+//
+// stdout: frames of a 40-byte header (AVIQ, u16 version 1, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
+// f64 shift_hz; little-endian) and then the samples as int16 I, Q (the 12-bit values, unscaled). flags bit 0: a
+// bank was dropped before this one. shift_hz: the requested frequency less the hardware centre, which the
+// consumer mixes to 0 Hz. gen changes when the stream restarts (reset any lock).
+// stdin, one command a line: "freq MHZ", "gain DB", "agc", "rate 20|40". stderr: a JSON status line a second.
+//
+// The sink runs on libusb's event thread and only copies; unpacking and writing happen on the main thread.
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "receiver.h"
+#include "stream88xx.h"
+#include "stream_cu.h"
+
+using namespace wsdr;
+
+namespace {
+
+constexpr size_t kBank = 65536;
+constexpr size_t kRing = 512; // 32 MiB: about 0.8 s at 40 MS/s
+
+struct Slot {
+  uint8_t data[kBank];
+  size_t bytes;
+  BankMeta meta;
+  bool dropped_before;
+};
+
+#pragma pack(push, 1)
+struct Header {
+  char magic[4] = {'A', 'V', 'I', 'Q'};
+  uint16_t version = 1;
+  uint16_t flags = 0;
+  uint32_t gen = 0;
+  uint32_t samples = 0;
+  uint64_t seq = 0;
+  double fs = 0;
+  double shift_hz = 0;
+};
+#pragma pack(pop)
+static_assert(sizeof(Header) == 40);
+
+std::vector<Slot> ring(kRing);
+std::atomic<uint64_t> head{0}, tail{0}, drops{0};
+std::atomic<bool> drop_pending{false}, quit{false};
+std::mutex mu;
+std::condition_variable cv;
+
+bool write_all(const void *p, size_t n) {
+  auto *b = static_cast<const uint8_t *>(p);
+  while (n) {
+    const ssize_t w = ::write(1, b, n);
+    if (w <= 0)
+      return false;
+    b += w;
+    n -= static_cast<size_t>(w);
+  }
+  return true;
+}
+
+double mhz_or_hz(const char *v) {
+  const double f = std::strtod(v, nullptr);
+  return f < 1e5 ? f * 1e6 : f;
+}
+
+int rate_sel_of(double msps) { return msps > 30 ? 1 : 2; }
+
+void control(Receiver &rx) {
+  char line[256];
+  while (!quit && std::fgets(line, sizeof line, stdin)) {
+    RxSettings s = rx.settings();
+    char cmd[32] = {};
+    double v = 0;
+    const int n = std::sscanf(line, "%31s %lf", cmd, &v);
+    if (n < 1)
+      continue;
+    const std::string c = cmd;
+    if (c == "freq" && n == 2)
+      s.freq = v < 1e5 ? v * 1e6 : v;
+    else if (c == "gain" && n == 2)
+      s.gain_db = v, s.agc = false;
+    else if (c == "agc")
+      s.agc = true;
+    else if (c == "rate" && n == 2)
+      s.rate_sel = rate_sel_of(v);
+    else {
+      std::fprintf(stderr, "{\"ev\":\"error\",\"error\":\"unknown command\"}\n");
+      continue;
+    }
+    rx.set(s);
+  }
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  std::signal(SIGPIPE, SIG_IGN);
+  RxSettings set;
+  set.freq = 5800e6;
+  set.rate_sel = 2;
+  set.gain_db = 40;
+  int bus = -1;
+  std::string port;
+  bool path_b = false;
+  double seconds = 0;
+  for (int i = 1; i < argc; i++) {
+    const std::string k = argv[i];
+    const char *v = i + 1 < argc ? argv[i + 1] : "";
+    if (k == "--freq") set.freq = mhz_or_hz(v), i++;
+    else if (k == "--rate") set.rate_sel = rate_sel_of(std::strtod(v, nullptr)), i++;
+    else if (k == "--gain") set.gain_db = std::strtod(v, nullptr), i++;
+    else if (k == "--agc") set.agc = true;
+    else if (k == "--path") path_b = std::string(v) == "b", i++;
+    else if (k == "--bus") bus = std::atoi(v), i++;
+    else if (k == "--port") port = v, i++;
+    else if (k == "--seconds") seconds = std::strtod(v, nullptr), i++;
+    else {
+      std::fprintf(stderr, "usage: wvrx-iq --freq MHZ [--rate 20|40] [--gain DB | --agc] [--path a|b] [--bus N --port P] "
+                           "[--seconds S]\n");
+      return 2;
+    }
+  }
+  if (isatty(1)) {
+    std::fprintf(stderr, "wvrx-iq writes binary IQ; pipe it into wvrx-live\n");
+    return 2;
+  }
+  Receiver rx(std::make_shared<Logger>());
+  try {
+    rx.open(kPid8812bu, set, bus, port);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "{\"ev\":\"open\",\"ok\":0,\"error\":\"%s\"}\n", e.what());
+    return 3;
+  }
+  const RxCaps caps = rx.caps();
+  std::fprintf(stderr, "{\"ev\":\"open\",\"ok\":1,\"chip\":\"%s\",\"superspeed\":%d,\"paths\":%d}\n", caps.chip.c_str(),
+               caps.superspeed, caps.paths);
+  rx.start([](const uint8_t *bank, size_t n, const BankMeta &m) {
+    const uint64_t h = head.load(std::memory_order_relaxed);
+    if (h - tail.load(std::memory_order_acquire) >= kRing) {
+      drops++;
+      drop_pending = true;
+      return;
+    }
+    Slot &s = ring[h % kRing];
+    s.bytes = std::min(n, kBank);
+    std::memcpy(s.data, bank, s.bytes);
+    s.meta = m;
+    s.dropped_before = drop_pending.exchange(false);
+    head.store(h + 1, std::memory_order_release);
+    cv.notify_one();
+  });
+  std::thread ctl(control, std::ref(rx));
+  ctl.detach();
+  const auto t0 = std::chrono::steady_clock::now();
+  auto next_status = t0;
+  std::vector<int16_t> out(kBank / 8 * 2);
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (seconds > 0 && std::chrono::duration<double>(now - t0).count() >= seconds)
+      break;
+    if (now >= next_status) {
+      const RxStatus st = rx.status();
+      std::fprintf(stderr,
+                   "{\"ev\":\"status\",\"state\":\"%s\",\"banks\":%llu,\"drops\":%llu,\"restarts\":%llu,\"centre_hz\":%.0f,"
+                   "\"fs\":%.0f,\"error\":\"%s\"}\n",
+                   rx_state_name(st.state), static_cast<unsigned long long>(st.banks),
+                   static_cast<unsigned long long>(drops.load()), static_cast<unsigned long long>(st.restarts),
+                   st.centre_hz, st.fs, st.error.c_str());
+      next_status += std::chrono::seconds(1);
+      if (st.state == RxState::Lost || st.state == RxState::Error)
+        break;
+    }
+    const uint64_t t = tail.load(std::memory_order_relaxed);
+    if (t == head.load(std::memory_order_acquire)) {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait_for(lk, std::chrono::milliseconds(50));
+      continue;
+    }
+    const Slot &s = ring[t % kRing];
+    const size_t words = s.bytes / 8;
+    for (size_t i = 0; i < words; i++) {
+      uint64_t w;
+      std::memcpy(&w, s.data + 8 * i, 8);
+      out[2 * i] = static_cast<int16_t>(path_b ? path_b_i(w, s.meta.cu) : la_i(w));
+      out[2 * i + 1] = static_cast<int16_t>(path_b ? path_b_q(w, s.meta.cu) : la_q(w));
+    }
+    Header h;
+    h.flags = s.dropped_before ? 1 : 0;
+    h.gen = s.meta.gen;
+    h.samples = static_cast<uint32_t>(words);
+    h.seq = s.meta.seq;
+    h.fs = s.meta.fs;
+    h.shift_hz = s.meta.shift_hz;
+    tail.store(t + 1, std::memory_order_release);
+    if (!write_all(&h, sizeof h) || !write_all(out.data(), words * 4))
+      break;
+  }
+  quit = true;
+  rx.stop();
+  rx.close();
+  return 0;
+}
