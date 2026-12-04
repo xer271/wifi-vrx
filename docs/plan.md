@@ -13,6 +13,7 @@ Guiding principle: the host should do as little work as possible. Make it work f
 - Encode each stream once and share it between DVR, the web and RTSP; no transcoding.
 - Default to the "Best" antenna mode (about one antenna's CPU) and combine only when a signal is weak.
 - Stream at 20 MS/s for analog channels.
+- Battery: try decode threads on the efficiency cores (QoS utility) first and move a stream to the performance cores only when it falls behind. Block on USB and queues rather than polling, and stop streaming adapters nobody is watching or recording. Measure with `powermetrics` (energy per stream), not only CPU %.
 
 ## How the adapters become receivers
 
