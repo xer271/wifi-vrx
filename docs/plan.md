@@ -50,7 +50,7 @@ Nathan (2026-12-04) is fine writing the decoders from scratch, using kepyur only
 - IQ source (GPL-2.0, separate process): wifi-sdr + devourer, unchanged apart from the macOS patch. The chip bring-up (firmware, RF tables, the on-chip streamer) is large and has nothing to do with decoding, so reimplementing it buys only a licence change. Later it could move behind a shared-memory ring instead of a pipe.
 - Decoders (new, MIT): written from [p4vrx](https://github.com/zerowidth/p4vrx)'s digitalrx decoder and findings, with kepyur's notes as a guide to what works at speed. Our codec is more complete than kepyur's (start-position shifts, all head codes, the last 10 records). For the PHY, kepyur's scattered-pilot channel suits the Wi-Fi adapter's 40 MHz filter even though it lost on the C5.
 - Oracles: kepyur's tools (built from the macOS patch) and digitalrx run on the same recordings, so each new stage can be checked against both. Running them for comparison copies no code.
-- Language for the decoders: Rust is the likely choice, since LLVM vectorises the hot loops (resampler, FFT, IDCT) as it does for kepyur's C++. Go would need assembly or cgo for those loops to stay near 0.3 of a core per stream.
+- Language for the decoders: Rust (Nathan, 2026-12-04), since LLVM vectorises the hot loops (resampler, FFT, IDCT) as it does for kepyur's C++. Go would need assembly or cgo for those loops to stay near 0.3 of a core per stream.
 - Server, web, encoding and integrations: Go, as before.
 - Make it work first: kepyur's engine can run the first end-to-end tests with real adapters while the new decoders are being written.
 
@@ -116,8 +116,7 @@ flowchart LR
 4. Go server: engine supervisor, ffmpeg/VideoToolbox, mediamtx, scan/tune API and web page, fake engine.
 5. Integrations: OBS first, then FPV Trackside and RotorHazard.
 
-## Open questions for Nathan
+## Hardware on order
 
-- Which Wi-Fi adapter models, and how many? Must be T3U, T3U Plus or T4U v3 (RTL8812BU).
-- Which hub(s)? Gen 1 (5 Gb/s) or Gen 2 (10 Gb/s)?
-- Rust or Go for the decoders?
+- Two TP-Link T3U Plus (`2357:0138`, single external antenna), two more to follow.
+- One 4-port 10 Gb/s hub. At most two digital video streams at a time are expected at events, so three adapters on the hub and one direct on the Mac's other port is enough.
