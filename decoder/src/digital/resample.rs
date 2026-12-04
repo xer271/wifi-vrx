@@ -43,6 +43,123 @@ fn hsum(a: [f32; L]) -> f32 {
     (h[0] + h[2]) + (h[1] + h[3])
 }
 
+// Per phase p = (t + HALF) % UP, the taps in the order of ascending input index, zero-padded at the front to
+// TAPS, a multiple of L.
+const TAPS: usize = ((2 * HALF) / UP + 1).next_multiple_of(L);
+
+fn phases(h: &[f32]) -> Vec<[f32; TAPS]> {
+    (0..UP)
+        .map(|p| {
+            let np = (2 * HALF - p) / UP + 1;
+            let mut tp = [0f32; TAPS];
+            for q in 0..np {
+                tp[TAPS - np + q] = h[p + UP * (np - 1 - q)];
+            }
+            tp
+        })
+        .collect()
+}
+
+/// One output: eight independent sums per component keep the FMA pipes busy instead of waiting on one chain.
+#[inline]
+fn dot(sr: &[f32], si: &[f32], tp: &[f32; TAPS]) -> C32 {
+    let (sr, si) = (&sr[..TAPS], &si[..TAPS]);
+    let (mut ar, mut ai) = ([0f32; L], [0f32; L]);
+    for c in 0..TAPS / L {
+        for l in 0..L {
+            ar[l] = sr[L * c + l].mul_add(tp[L * c + l], ar[l]);
+            ai[l] = si[L * c + l].mul_add(tp[L * c + l], ai[l]);
+        }
+    }
+    C32::new(hsum(ar), hsum(ai))
+}
+
+/// The same filter on a stream: raw samples in as they arrive, 27 MS/s out. The first DC_HALF inputs only prime the
+/// running mean, so the output starts where the batch version stops reflecting at the start.
+pub struct Resampler {
+    phases: Vec<[f32; TAPS]>,
+    raw: Vec<C32>,
+    /// Global index of raw[0], and of xr[0] and xi[0].
+    r0: usize,
+    x0: usize,
+    xr: Vec<f32>,
+    xi: Vec<f32>,
+    /// The running sum of raw[k - DC_HALF..k + DC_HALF] for the next x index k; f64 keeps it exact indefinitely.
+    dc: (f64, f64),
+    k: usize,
+    /// Next output index.
+    pub m: usize,
+}
+
+impl Default for Resampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Resampler {
+    pub fn new() -> Self {
+        let dc = DC_HALF as usize;
+        let m = (dc + TAPS - 1) * UP;
+        Resampler {
+            phases: phases(&taps()),
+            raw: vec![],
+            r0: 0,
+            x0: dc,
+            xr: vec![],
+            xi: vec![],
+            dc: (0.0, 0.0),
+            k: 0,
+            m: (m - HALF).div_ceil(DOWN),
+        }
+    }
+
+    /// Appends the outputs that `raw` completes to `out`.
+    pub fn push(&mut self, raw: &[C32], out: &mut Vec<C32>) {
+        let dc = DC_HALF as usize;
+        self.raw.extend_from_slice(raw);
+        let end = self.r0 + self.raw.len();
+        if self.k == 0 {
+            if end < 2 * dc {
+                return;
+            }
+            for v in &self.raw[..2 * dc] {
+                self.dc.0 += v.re as f64;
+                self.dc.1 += v.im as f64;
+            }
+            self.k = dc;
+        }
+        while self.k + dc < end {
+            let r = |i: usize| self.raw[i - self.r0];
+            let v = r(self.k);
+            self.xr.push(v.re * 0.5 - (self.dc.0 / 4096.0) as f32);
+            self.xi.push(v.im * 0.5 - (self.dc.1 / 4096.0) as f32);
+            let (a, b) = (r(self.k + dc), r(self.k - dc));
+            self.dc.0 += a.re as f64 - b.re as f64;
+            self.dc.1 += a.im as f64 - b.im as f64;
+            self.k += 1;
+        }
+        let xend = self.x0 + self.xr.len();
+        loop {
+            let t = self.m * DOWN;
+            let i1 = (t + HALF) / UP;
+            if i1 >= xend {
+                break;
+            }
+            let i0 = i1 + 1 - TAPS - self.x0;
+            out.push(dot(&self.xr[i0..], &self.xi[i0..], &self.phases[(t + HALF) % UP]));
+            self.m += 1;
+        }
+        let keep_r = self.k - dc;
+        self.raw.drain(..keep_r - self.r0);
+        self.r0 = keep_r;
+        let keep_x = ((self.m * DOWN + HALF) / UP + 1 - TAPS).min(xend);
+        self.xr.drain(..keep_x - self.x0);
+        self.xi.drain(..keep_x - self.x0);
+        self.x0 = keep_x;
+    }
+}
+
 pub fn resample(raw: &[C32]) -> Vec<C32> {
     let n = raw.len();
     let refl = |k: isize| -> usize {
@@ -72,19 +189,7 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
         };
     }
     let h = taps();
-    // Per phase p = (t + HALF) % UP, the taps in the order of ascending input index, zero-padded at the front to
-    // TAPS, a multiple of L.
-    const TAPS: usize = ((2 * HALF) / UP + 1).next_multiple_of(L);
-    let phases: Vec<[f32; TAPS]> = (0..UP)
-        .map(|p| {
-            let np = (2 * HALF - p) / UP + 1;
-            let mut tp = [0f32; TAPS];
-            for q in 0..np {
-                tp[TAPS - np + q] = h[p + UP * (np - 1 - q)];
-            }
-            tp
-        })
-        .collect();
+    let phases = phases(&h);
     let nout = (n * UP).div_ceil(DOWN);
     let mut y = vec![C32::new(0.0, 0.0); nout];
     let slow = |m: usize| -> C32 {
@@ -111,17 +216,34 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
     for m in first..last {
         let t = m * DOWN;
         let i0 = (t + HALF) / UP + 1 - TAPS;
-        let tp = &phases[(t + HALF) % UP];
-        let (sr, si) = (&xr[i0..i0 + TAPS], &xi[i0..i0 + TAPS]);
-        // Eight independent sums per component keep the FMA pipes busy instead of waiting on one chain.
-        let (mut ar, mut ai) = ([0f32; L], [0f32; L]);
-        for c in 0..TAPS / L {
-            for l in 0..L {
-                ar[l] = sr[L * c + l].mul_add(tp[L * c + l], ar[l]);
-                ai[l] = si[L * c + l].mul_add(tp[L * c + l], ai[l]);
-            }
-        }
-        y[m] = C32::new(hsum(ar), hsum(ai));
+        y[m] = dot(&xr[i0..i0 + TAPS], &xi[i0..i0 + TAPS], &phases[(t + HALF) % UP]);
     }
     y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_matches_batch() {
+        let mut seed = 1u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) as i32 - 32768) as f32 / 256.0
+        };
+        let raw: Vec<C32> = (0..200_000).map(|_| C32::new(rnd(), rnd())).collect();
+        let batch = resample(&raw);
+        let mut rs = Resampler::new();
+        let m0 = rs.m;
+        let mut out = vec![];
+        for chunk in raw.chunks(8191) {
+            rs.push(chunk, &mut out);
+        }
+        assert!(out.len() > 100_000);
+        for (i, v) in out.iter().enumerate() {
+            let d = (*v - batch[m0 + i]).norm();
+            assert!(d < 1e-3, "output {}: {} vs {}", m0 + i, v, batch[m0 + i]);
+        }
+    }
 }
