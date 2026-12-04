@@ -1,6 +1,7 @@
 //! Digital video block codec: slots in, YCbCr planes out. A port of digitalrx's codec.c, full size only.
 
 use super::modes::Mode;
+use std::arch::aarch64::*;
 
 const HEADER_SLOTS: usize = 11;
 
@@ -176,61 +177,104 @@ fn chroma_coeffs(r: &mut Bits, x: &mut Block) {
 const CB: u32 = 13;
 const P1: u32 = 2;
 
-fn descale(x: i32, n: u32) -> i32 {
-    (x + (1 << (n - 1))) >> n
+/// Eight lanes of i32 in two NEON registers, one lane per column (first pass) or row (second pass); LLVM won't
+/// vectorise the plain-array version.
+#[derive(Clone, Copy)]
+struct V(int32x4_t, int32x4_t);
+
+impl std::ops::Add for V {
+    type Output = V;
+    #[inline(always)]
+    fn add(self, o: V) -> V {
+        unsafe { V(vaddq_s32(self.0, o.0), vaddq_s32(self.1, o.1)) }
+    }
+}
+impl std::ops::Sub for V {
+    type Output = V;
+    #[inline(always)]
+    fn sub(self, o: V) -> V {
+        unsafe { V(vsubq_s32(self.0, o.0), vsubq_s32(self.1, o.1)) }
+    }
+}
+impl std::ops::Mul<i32> for V {
+    type Output = V;
+    #[inline(always)]
+    fn mul(self, c: i32) -> V {
+        unsafe { V(vmulq_n_s32(self.0, c), vmulq_n_s32(self.1, c)) }
+    }
+}
+impl V {
+    #[inline(always)]
+    fn load(r: &[i32; 8]) -> V {
+        unsafe { V(vld1q_s32(r.as_ptr()), vld1q_s32(r.as_ptr().add(4))) }
+    }
+    /// descale(x, N): add half, shift right arithmetic.
+    #[inline(always)]
+    fn rshr<const N: i32>(self) -> V {
+        unsafe { V(vrshrq_n_s32::<N>(self.0), vrshrq_n_s32::<N>(self.1)) }
+    }
+}
+
+#[inline(always)]
+unsafe fn t4(a: int32x4_t, b: int32x4_t, c: int32x4_t, d: int32x4_t) -> [int32x4_t; 4] {
+    unsafe {
+        let (ab0, ab1) = (vtrn1q_s32(a, b), vtrn2q_s32(a, b));
+        let (cd0, cd1) = (vtrn1q_s32(c, d), vtrn2q_s32(c, d));
+        let f = |x: int32x4_t| vreinterpretq_s64_s32(x);
+        let g = |x: int64x2_t| vreinterpretq_s32_s64(x);
+        [
+            g(vtrn1q_s64(f(ab0), f(cd0))),
+            g(vtrn1q_s64(f(ab1), f(cd1))),
+            g(vtrn2q_s64(f(ab0), f(cd0))),
+            g(vtrn2q_s64(f(ab1), f(cd1))),
+        ]
+    }
+}
+
+#[inline(always)]
+fn transpose(m: [V; 8]) -> [V; 8] {
+    unsafe {
+        let a = t4(m[0].0, m[1].0, m[2].0, m[3].0);
+        let b = t4(m[0].1, m[1].1, m[2].1, m[3].1);
+        let c = t4(m[4].0, m[5].0, m[6].0, m[7].0);
+        let d = t4(m[4].1, m[5].1, m[6].1, m[7].1);
+        [V(a[0], c[0]), V(a[1], c[1]), V(a[2], c[2]), V(a[3], c[3]), V(b[0], d[0]), V(b[1], d[1]), V(b[2], d[2]), V(b[3], d[3])]
+    }
 }
 
 /// One 8-point pass; returns the outputs 0..7 before descaling.
-fn idct_1d(i: [i32; 8]) -> [i32; 8] {
+#[inline(always)]
+fn idct_1d<T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<i32, Output = T>>(
+    i: [T; 8],
+) -> [T; 8] {
     let z1 = (i[2] + i[6]) * 4433;
     let t2 = z1 - i[6] * 15137;
     let t3 = z1 + i[2] * 6270;
     let t0 = (i[0] + i[4]) * (1 << CB);
     let t1 = (i[0] - i[4]) * (1 << CB);
     let (a10, a13, a11, a12) = (t0 + t3, t0 - t3, t1 + t2, t1 - t2);
-    let (mut o0, mut o1, mut o2, mut o3) = (i[7], i[5], i[3], i[1]);
-    let (mut y1, mut y2, mut y3, mut y4) = (o0 + o3, o1 + o2, o0 + o2, o1 + o3);
+    let (o0, o1, o2, o3) = (i[7], i[5], i[3], i[1]);
+    let (y1, y2, y3, y4) = (o0 + o3, o1 + o2, o0 + o2, o1 + o3);
     let y5 = (y3 + y4) * 9633;
-    o0 *= 2446;
-    o1 *= 16819;
-    o2 *= 25172;
-    o3 *= 12299;
-    y1 *= -7373;
-    y2 *= -20995;
-    y3 = y3 * -16069 + y5;
-    y4 = y4 * -3196 + y5;
-    o0 += y1 + y3;
-    o1 += y2 + y4;
-    o2 += y2 + y3;
-    o3 += y1 + y4;
+    let (y1, y2) = (y1 * -7373, y2 * -20995);
+    let y3 = y3 * -16069 + y5;
+    let y4 = y4 * -3196 + y5;
+    let o0 = o0 * 2446 + y1 + y3;
+    let o1 = o1 * 16819 + y2 + y4;
+    let o2 = o2 * 25172 + y2 + y3;
+    let o3 = o3 * 12299 + y1 + y4;
     [a10 + o3, a11 + o2, a12 + o1, a13 + o0, a13 - o0, a12 - o1, a11 - o2, a10 - o3]
 }
 
 fn idct(x: &Block, out: &mut [i16], stride: usize, bias: i32) {
-    let mut ws = [[0i32; 8]; 8];
-    for c in 0..8 {
-        if (1..8).all(|r| x[r][c] == 0) {
-            let dc = x[0][c] * (1 << P1);
-            for row in ws.iter_mut() {
-                row[c] = dc;
-            }
-            continue;
-        }
-        let o = idct_1d([x[0][c], x[1][c], x[2][c], x[3][c], x[4][c], x[5][c], x[6][c], x[7][c]]);
-        for r in 0..8 {
-            ws[r][c] = descale(o[r], CB - P1);
-        }
-    }
-    for y in 0..8 {
-        let w = ws[y];
-        let row = &mut out[y * stride..y * stride + 8];
-        if w[1..].iter().all(|&v| v == 0) {
-            row.fill((descale(w[0], P1 + 5) + bias) as i16);
-            continue;
-        }
-        let o = idct_1d(w);
-        for k in 0..8 {
-            row[k] = (descale(o[k], CB + P1 + 5) + bias) as i16;
+    let ws = idct_1d(std::array::from_fn(|r| V::load(&x[r]))).map(|v| v.rshr::<{ (CB - P1) as i32 }>());
+    let o = transpose(idct_1d(transpose(ws)));
+    unsafe {
+        let b = vdupq_n_s32(bias);
+        for y in 0..8 {
+            let v = o[y].rshr::<{ (CB + P1 + 5) as i32 }>();
+            let r = vcombine_s16(vmovn_s32(vaddq_s32(v.0, b)), vmovn_s32(vaddq_s32(v.1, b)));
+            vst1q_s16(out[y * stride..y * stride + 8].as_mut_ptr(), r);
         }
     }
 }
