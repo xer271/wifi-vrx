@@ -129,34 +129,50 @@ impl Resampler {
             }
             self.k = dc;
         }
-        while self.k + dc < end {
-            let r = |i: usize| self.raw[i - self.r0];
-            let v = r(self.k);
-            self.xr.push(v.re * 0.5 - (self.dc.0 / 4096.0) as f32);
-            self.xi.push(v.im * 0.5 - (self.dc.1 / 4096.0) as f32);
-            let (a, b) = (r(self.k + dc), r(self.k - dc));
-            self.dc.0 += a.re as f64 - b.re as f64;
-            self.dc.1 += a.im as f64 - b.im as f64;
-            self.k += 1;
+        let todo = (end - dc).saturating_sub(self.k);
+        let (raw, base) = (&self.raw[..], self.k - self.r0);
+        let (mut sr, mut si) = self.dc;
+        let n0 = self.xr.len();
+        self.xr.resize(n0 + todo, 0.0);
+        self.xi.resize(n0 + todo, 0.0);
+        let (xr, xi) = (&mut self.xr[n0..], &mut self.xi[n0..]);
+        let (lo, mid, hi) = (&raw[base - dc..base - dc + todo], &raw[base..base + todo], &raw[base + dc..base + dc + todo]);
+        for j in 0..todo {
+            xr[j] = mid[j].re * 0.5 - (sr / 4096.0) as f32;
+            xi[j] = mid[j].im * 0.5 - (si / 4096.0) as f32;
+            sr += hi[j].re as f64 - lo[j].re as f64;
+            si += hi[j].im as f64 - lo[j].im as f64;
         }
+        self.dc = (sr, si);
+        self.k += todo;
         let xend = self.x0 + self.xr.len();
-        loop {
-            let t = self.m * DOWN;
-            let i1 = (t + HALF) / UP;
-            if i1 >= xend {
-                break;
-            }
-            let i0 = i1 + 1 - TAPS - self.x0;
-            out.push(dot(&self.xr[i0..], &self.xi[i0..], &self.phases[(t + HALF) % UP]));
-            self.m += 1;
+        let (xr, xi, x0) = (&self.xr[..], &self.xi[..], self.x0);
+        let m0 = self.m;
+        let mut m1 = m0;
+        while (m1 * DOWN + HALF) / UP < xend {
+            m1 += 1;
         }
+        let o0 = out.len();
+        out.resize(o0 + (m1 - m0), C32::new(0.0, 0.0));
+        for (m, o) in (m0..m1).zip(&mut out[o0..]) {
+            let t = m * DOWN;
+            let i0 = (t + HALF) / UP + 1 - TAPS - x0;
+            *o = dot(&xr[i0..i0 + TAPS], &xi[i0..i0 + TAPS], &self.phases[(t + HALF) % UP]);
+        }
+        let m = m1;
+        self.m = m;
+        // Compact only now and then: each drain moves what's kept.
         let keep_r = self.k - dc;
-        self.raw.drain(..keep_r - self.r0);
-        self.r0 = keep_r;
+        if keep_r - self.r0 > 1 << 16 {
+            self.raw.drain(..keep_r - self.r0);
+            self.r0 = keep_r;
+        }
         let keep_x = ((self.m * DOWN + HALF) / UP + 1 - TAPS).min(xend);
-        self.xr.drain(..keep_x - self.x0);
-        self.xi.drain(..keep_x - self.x0);
-        self.x0 = keep_x;
+        if keep_x - self.x0 > 1 << 16 {
+            self.xr.drain(..keep_x - self.x0);
+            self.xi.drain(..keep_x - self.x0);
+            self.x0 = keep_x;
+        }
     }
 }
 
