@@ -60,8 +60,8 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
     }
     let h = taps();
     // Per phase p = (t + HALF) % UP, the taps in the order of ascending input index, zero-padded at the front to
-    // TAPS so outputs can be summed side by side; leading zeros leave each sum unchanged.
-    const TAPS: usize = (2 * HALF) / UP + 1;
+    // TAPS, a multiple of 4, so each sum runs four lanes wide.
+    const TAPS: usize = ((2 * HALF) / UP + 1).next_multiple_of(4);
     let phases: Vec<[f32; TAPS]> = (0..UP)
         .map(|p| {
             let np = (2 * HALF - p) / UP + 1;
@@ -87,7 +87,7 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
         acc
     };
     // Outputs whose whole span lies inside the input go four at a time; the few at each end one by one.
-    let first = (HALF + DOWN - 1) / DOWN + 1;
+    let first = ((TAPS - 1) * UP).saturating_sub(HALF).div_ceil(DOWN).max(HALF.div_ceil(DOWN));
     let mut last = first;
     while last < nout && (last * DOWN + HALF) / UP < n {
         last += 1;
@@ -95,27 +95,21 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
     for m in (0..first).chain(last..nout) {
         y[m] = slow(m);
     }
-    let mut m = first;
-    while m + 4 <= last {
-        let mut base = [0usize; 4];
-        let mut tps = [&phases[0]; 4];
-        for l in 0..4 {
-            let t = (m + l) * DOWN;
-            base[l] = (t + HALF) / UP + 1 - TAPS;
-            tps[l] = &phases[(t + HALF) % UP];
-        }
+    for m in first..last {
+        let t = m * DOWN;
+        let i0 = (t + HALF) / UP + 1 - TAPS;
+        let tp = &phases[(t + HALF) % UP];
+        let (sr, si) = (&xr[i0..i0 + TAPS], &xi[i0..i0 + TAPS]);
         let (mut ar, mut ai) = ([0f32; 4], [0f32; 4]);
-        for q in 0..TAPS {
+        for c in 0..TAPS / 4 {
             for l in 0..4 {
-                ar[l] += xr[base[l] + q] * tps[l][q];
-                ai[l] += xi[base[l] + q] * tps[l][q];
+                ar[l] += sr[4 * c + l] * tp[4 * c + l];
+                ai[l] += si[4 * c + l] * tp[4 * c + l];
             }
         }
-        for l in 0..4 {
-            y[m + l] = C32::new(ar[l], ai[l]);
-        }
-        m += 4;
+        y[m] = C32::new((ar[0] + ar[1]) + (ar[2] + ar[3]), (ai[0] + ai[1]) + (ai[2] + ai[3]));
     }
+    let m = last;
     for mm in m..last {
         y[mm] = slow(mm);
     }
