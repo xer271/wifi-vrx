@@ -137,13 +137,6 @@ fn linfit(y: &[f32; 24]) -> (f32, f32) {
     ((ym - b as f64 * xm) as f32, b)
 }
 
-fn interp(k: i32, fp: &[f32; 24]) -> f32 {
-    let t = tables();
-    let p = t.interp_p[ix(k)] as usize;
-    let f = t.interp_f[ix(k)];
-    fp[p] + f * (fp[p + 1] - fp[p])
-}
-
 fn arg(z: C32) -> f32 {
     z.im.atan2(z.re)
 }
@@ -209,8 +202,16 @@ fn channel_from_training(t: &[Spec], h: &mut Spec) {
     sign_walk(&z, h);
 }
 
-/// Divide by H, then by a per-symbol gain from the 24 continual pilots, interpolated across bins.
-fn equalize(st: &Spec, h: &Spec, out: &mut Spec) {
+/// 1/H per bin, computed once per frame so equalize multiplies instead of divides.
+fn inverse(h: &Spec) -> Box<Spec> {
+    Box::new(std::array::from_fn(|i| {
+        let d = h[i] + 1e-9;
+        d.conj() / d.norm_sqr()
+    }))
+}
+
+/// Divide by H (hinv = 1/H), then by a per-symbol gain from the 24 continual pilots, interpolated across bins.
+fn equalize(st: &Spec, h: &Spec, hinv: &Spec, out: &mut Spec) {
     let (mut mag, mut ph, mut res) = ([0f32; 24], [0f32; 24], [0f32; 24]);
     for p in 0..24 {
         let r = st[ix(CONT[p])] / (h[ix(CONT[p])] * CONT_VALUE[p]);
@@ -222,11 +223,22 @@ fn equalize(st: &Spec, h: &Spec, out: &mut Spec) {
     for p in 0..24 {
         res[p] = ph[p] - (a + b * CONT[p] as f32);
     }
+    let t = tables();
+    // Phase (in table steps) and 1/gain per bin in one vectorisable pass; the table lookups follow.
+    let x_scale = (EXPJ_N as f64 / (2.0 * std::f64::consts::PI)) as f32;
+    let (mut xs, mut ig) = ([0f32; N], [0f32; N]);
     for i in 0..N {
-        let k = i as i32 - 512;
-        let g = expj(a + b * k as f32 + interp(k, &res)) * interp(k, &mag);
-        let d = h[i] * g + 1e-9;
-        out[i] = st[i] * d.conj() / (d * d.conj()).re;
+        let k = i as f32 - 512.0;
+        let (p, f) = (t.interp_p[i] as usize, t.interp_f[i]);
+        xs[i] = (a + b * k + (res[p] + f * (res[p + 1] - res[p]))) * x_scale;
+        ig[i] = 1.0 / (mag[p] + f * (mag[p + 1] - mag[p]));
+    }
+    for i in 0..N {
+        let fl = xs[i].floor();
+        let j = (fl as i32 & (EXPJ_N as i32 - 1)) as usize;
+        // conj(e) is 1/e: the table's lerp keeps |e| within 3e-7 of 1.
+        let e = t.expj[j] + (t.expj[j + 1] - t.expj[j]) * (xs[i] - fl);
+        out[i] = st[i] * hinv[i] * e.conj() * ig[i];
     }
 }
 
@@ -371,16 +383,17 @@ pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'
     lap(&mut st, 0);
     let mut h = [ZERO; N];
     channel_from_training(&tr, &mut h);
+    let hinv = inverse(&h);
     let mut x = [ZERO; N];
     for ej in e.iter_mut() {
         x = *ej;
-        equalize(&x, &h, ej);
+        equalize(&x, &h, &hinv, ej);
     }
     let o0 = scattered_offset_d0(&e);
     let offsets: Vec<i32> = (0..nd).map(|j| pymod(o0 - 8 * j as i32, 32)).collect();
     for ts in tr.iter_mut() {
         let tmp = *ts;
-        equalize(&tmp, &h, ts);
+        equalize(&tmp, &h, &hinv, ts);
     }
     lap(&mut st, 1);
     let mut trim = [ZERO; N];
@@ -393,7 +406,7 @@ pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'
     }
     let mut x_off = -1;
     if let Some(xi) = xi {
-        equalize(&spec[xi], &h, &mut x);
+        equalize(&spec[xi], &h, &hinv, &mut x);
         for k in 0..N {
             x[k] *= trim[k];
         }
