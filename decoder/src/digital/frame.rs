@@ -172,7 +172,7 @@ fn sign_walk(z: &Spec, h: &mut Spec) {
             while k != k1 {
                 if is_active(k) {
                     let zz = z[ix(k)];
-                    let hh = if (zz - prev).norm() <= (-zz - prev).norm() { zz } else { -zz };
+                    let hh = if (zz - prev).norm_sqr() <= (-zz - prev).norm_sqr() { zz } else { -zz };
                     h[ix(k)] = hh;
                     prev = hh;
                 }
@@ -214,7 +214,7 @@ fn equalize(st: &Spec, h: &Spec, out: &mut Spec) {
     let (mut mag, mut ph, mut res) = ([0f32; 24], [0f32; 24], [0f32; 24]);
     for p in 0..24 {
         let r = st[ix(CONT[p])] / (h[ix(CONT[p])] * CONT_VALUE[p]);
-        mag[p] = r.norm();
+        mag[p] = super::consts::mag(r);
         ph[p] = arg(r);
     }
     unwrap(&mut ph);
@@ -243,7 +243,7 @@ fn scattered_offset_d0(e: &[Spec]) -> i32 {
             if o % 8 != 4 {
                 continue;
             }
-            cm[(o / 8) as usize] += ej[ix(b)].norm() as f64;
+            cm[(o / 8) as usize] += mag(ej[ix(b)]) as f64;
             cn[(o / 8) as usize] += 1;
         }
         for c in 0..4 {

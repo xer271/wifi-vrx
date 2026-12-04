@@ -23,3 +23,9 @@ pub fn is_active(b: i32) -> bool {
 pub fn ix(b: i32) -> usize {
     (b + 512) as usize
 }
+
+/// |z| without hypot's overflow guard, which these magnitudes never need and which costs a libm call.
+#[inline]
+pub fn mag(z: num_complex::Complex32) -> f32 {
+    z.norm_sqr().sqrt()
+}

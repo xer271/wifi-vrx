@@ -58,7 +58,7 @@ impl<'a> Sync<'a> {
                 e0 += y[b].norm_sqr() - y[a].norm_sqr();
                 e1 += y[b + N].norm_sqr() - y[a + N].norm_sqr();
             }
-            fold[i % SYM] += s.norm() / (0.5 * (e0 + e1) + 1e-9);
+            fold[i % SYM] += mag(s) / (0.5 * (e0 + e1) + 1e-9);
             cnt[i % SYM] += 1;
         }
         let mut best = 0;
@@ -126,7 +126,7 @@ impl<'a> Sync<'a> {
             }
             prev = cur;
         }
-        let best = (0..7).fold(0, |b, k| if acc[k].norm() > acc[b].norm() { k } else { b });
+        let best = (0..7).fold(0, |b, k| if acc[k].norm_sqr() > acc[b].norm_sqr() { k } else { b });
         self.whole_bins = best as i32 - 3;
         self.set_cfo(self.cfo + self.whole_bins as f64 * FS / N as f64);
     }
@@ -158,7 +158,7 @@ pub fn training_runs(spec: &[[C32; N]]) -> Vec<(usize, usize)> {
             ea += a.norm_sqr();
             eb += bb.norm_sqr();
         }
-        cs[t - 1] = c.norm() / (ea * eb).sqrt();
+        cs[t - 1] = mag(c) / (ea * eb).sqrt();
     }
     let nc = nsym - 1;
     let mut runs = vec![];
