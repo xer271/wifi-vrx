@@ -37,12 +37,7 @@ fn decode(raw: &[num_complex::Complex32], fs: f64, out: Option<&Path>, verbose: 
             }
             if let Some(dir) = out {
                 std::fs::create_dir_all(dir).unwrap();
-                let mut data = format!("P5\n{} {}\n255\n", video::WIDTH, 2 * fl.std.lines).into_bytes();
-                for row in fl.y.chunks(video::WIDTH) {
-                    data.extend_from_slice(row);
-                    data.extend_from_slice(row);
-                }
-                std::fs::write(dir.join(format!("field{n}.pgm")), data).unwrap();
+                std::fs::write(dir.join(format!("field{n}.ppm")), ppm(&fl)).unwrap();
             }
             n += 1;
         }
@@ -81,4 +76,24 @@ fn main() {
         pct(best[2]),
         pct(best[1] + best[2])
     );
+}
+
+/// BT.601 limited range to RGB, each field line twice.
+fn ppm(f: &video::Field) -> Vec<u8> {
+    let w = video::WIDTH;
+    let mut data = format!("P6\n{} {}\n255\n", w, 2 * f.std.lines).into_bytes();
+    let mut row = vec![0u8; 3 * w];
+    for y in 0..f.std.lines {
+        for x in 0..w {
+            let l = 1.164 * (f.y[y * w + x] as f32 - 16.0);
+            let (u, v) = (f.cb[y * w / 2 + x / 2] as f32 - 128.0, f.cr[y * w / 2 + x / 2] as f32 - 128.0);
+            let rgb = [l + 1.596 * v, l - 0.392 * u - 0.813 * v, l + 2.017 * u];
+            for c in 0..3 {
+                row[3 * x + c] = rgb[c].clamp(0.0, 255.0) as u8;
+            }
+        }
+        data.extend_from_slice(&row);
+        data.extend_from_slice(&row);
+    }
+    data
 }

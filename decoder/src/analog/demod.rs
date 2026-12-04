@@ -10,7 +10,7 @@ const LP: usize = 25;
 /// Video stops at 4.2 MHz (NTSC) to 5 MHz (PAL); the sound carriers start at 6 MHz.
 const LP_CUT: f64 = 4.6e6;
 
-fn kaiser_sinc(n: usize, fc: f64, beta: f64) -> Vec<f32> {
+pub(crate) fn kaiser_sinc(n: usize, fc: f64, beta: f64) -> Vec<f32> {
     let i0 = |x: f64| {
         let (mut s, mut t) = (1.0, 1.0);
         for k in 1..40 {

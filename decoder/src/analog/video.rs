@@ -2,6 +2,7 @@
 //! standard, lock a line clock to the hsync edges, clamp each line to its back porch, count lines from the
 //! vertical sync, and sample the active picture.
 
+use super::chroma::{self, Chroma};
 use super::demod::FS;
 
 #[derive(Debug, PartialEq)]
@@ -20,6 +21,8 @@ pub struct Standard {
     pub sync: f32,
     /// Back porch window (µs after the leading edge): a whole number of burst cycles, so the burst averages out.
     pub porch: (f64, f64),
+    /// Colour subcarrier; None to decode grey.
+    pub fsc: Option<f64>,
 }
 
 pub const NTSC: Standard = Standard {
@@ -31,6 +34,7 @@ pub const NTSC: Standard = Standard {
     skip: [17, 17],
     sync: 0.4,
     porch: (5.4, 5.4 + 10.0 / 3.579_545),
+    fsc: Some(3_579_545.45),
 };
 
 pub const PAL: Standard = Standard {
@@ -42,6 +46,7 @@ pub const PAL: Standard = Standard {
     skip: [22, 23],
     sync: 0.3 / 0.7,
     porch: (5.6, 5.6 + 10.0 / 4.433_619),
+    fsc: None,
 };
 
 pub const WIDTH: usize = 720;
@@ -50,8 +55,10 @@ pub struct Field {
     pub std: &'static Standard,
     /// 0 when the field's broad pulses start on a line boundary (NTSC field 1, PAL field 1), else 1.
     pub parity: u8,
-    /// BT.601 luma, WIDTH x std.lines.
+    /// BT.601 luma, WIDTH x std.lines, and chroma at half width (4:2:2).
     pub y: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
     /// Lines that had an hsync where expected.
     pub locked: usize,
 }
@@ -81,9 +88,12 @@ struct Lock {
     line: Option<usize>,
     in_vsync: bool,
     field: Option<Field>,
+    chroma: Option<Chroma>,
 }
 
 pub struct Decoder {
+    seg: Vec<f32>,
+    line: chroma::Line,
     buf: Vec<f32>,
     /// Stream index of buf[0].
     b0: u64,
@@ -111,7 +121,14 @@ impl Default for Decoder {
 
 impl Decoder {
     pub fn new() -> Self {
-        Decoder { buf: vec![], b0: 0, lock: None, stats: Stats::default() }
+        Decoder {
+            seg: vec![],
+            line: chroma::Line { y: vec![], uv: vec![] },
+            buf: vec![],
+            b0: 0,
+            lock: None,
+            stats: Stats::default(),
+        }
     }
 
     pub fn push(&mut self, x: &[f32], out: &mut Vec<Field>) {
@@ -182,6 +199,7 @@ impl Decoder {
                         line: None,
                         in_vsync: false,
                         field: None,
+                        chroma: std.fsc.map(Chroma::new),
                     });
                     return true;
                 }
@@ -251,7 +269,8 @@ impl Decoder {
                 }
                 let parity = if first_half { 0 } else { 1 };
                 l.line = Some(0);
-                l.field = Some(Field { std, parity, y: vec![16; WIDTH * std.lines], locked: 0 });
+                let n = WIDTH * std.lines;
+                l.field = Some(Field { std, parity, y: vec![16; n], cb: vec![128; n / 2], cr: vec![128; n / 2], locked: 0 });
             }
             l.in_vsync = vs;
             if !vs {
@@ -264,13 +283,45 @@ impl Decoder {
             if let (Some(n), Some(f)) = (l.line, l.field.as_mut()) {
                 let row = n.wrapping_sub(std.skip[f.parity as usize]);
                 if row < std.lines {
-                    let scale = 219.0 * std.sync / (l.blank - l.tip);
+                    let frac = std.sync / (l.blank - l.tip);
                     let step = std.active_width * us / WIDTH as f64 * l.period / std.line;
                     let t0 = e0 + std.active_start * us + 0.5 * step;
+                    // The line from its burst to past its active end, black-referenced, sign-corrected.
+                    let i0 = (e0 + std.porch.0 * us) as usize - 2 * chroma::DELAY;
+                    let i1 = (t0 + WIDTH as f64 * step) as usize + 2 * chroma::DELAY;
+                    self.seg.clear();
+                    self.seg.extend(v[i0..i1].iter().map(|x| s * x - l.blank));
+                    let ln = &mut self.line;
+                    let mut colour = None;
+                    if let Some(c) = l.chroma.as_mut() {
+                        let b0 = 2 * chroma::DELAY;
+                        c.line(&self.seg, self.b0 + i0 as u64, b0..b0 + ((std.porch.1 - std.porch.0) * us) as usize, ln);
+                        // Colour gain from the burst (nominally 20 % of black to white); no colour without one.
+                        let burst = c.burst.norm() * frac;
+                        if burst > 0.05 {
+                            colour = Some(0.2 / c.burst.norm());
+                        }
+                    } else {
+                        ln.y.clear();
+                        ln.y.extend_from_slice(&self.seg);
+                    }
+                    let t0 = t0 - i0 as f64;
                     let dst = &mut f.y[row * WIDTH..(row + 1) * WIDTH];
                     for (j, p) in dst.iter_mut().enumerate() {
-                        let x = s * catmull_rom(v, t0 + j as f64 * step);
-                        *p = (16.0 + (x - l.blank) * scale).clamp(0.0, 255.0) as u8;
+                        let x = catmull_rom(&ln.y, t0 + j as f64 * step);
+                        *p = (16.0 + 219.0 * x * frac).clamp(0.0, 255.0) as u8;
+                    }
+                    if let Some(acc) = colour {
+                        let (cb, cr) = (&mut f.cb[row * WIDTH / 2..], &mut f.cr[row * WIDTH / 2..]);
+                        for q in 0..WIDTH / 2 {
+                            let t = (t0 + (2 * q) as f64 * step + 0.5 * step - chroma::DELAY as f64) / chroma::DEC as f64;
+                            let j = t as usize;
+                            let w = (t - j as f64) as f32;
+                            let uv = (ln.uv[j] * (1.0 - w) + ln.uv[j + 1] * w) * acc;
+                            // BT.601 from NTSC's U = 0.492 (B - Y), V = 0.877 (R - Y).
+                            cb[q] = (128.0 + 126.3 / 0.492 * uv.re).clamp(0.0, 255.0) as u8;
+                            cr[q] = (128.0 + 159.7 / 0.877 * uv.im).clamp(0.0, 255.0) as u8;
+                        }
                     }
                     if found.is_some() {
                         f.locked += 1;
