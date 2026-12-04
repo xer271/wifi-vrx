@@ -43,16 +43,16 @@ The chip ships 8 bytes per sample whatever the antenna count: 320 MB/s per adapt
 - Analog costs ~0.15 core per stream [M].
 - Four digital video streams, plus USB unpacking and VideoToolbox H.264 encoding (hardware), is about 2.5-4 cores on a 4P+6E fanless M4 Air [I]. Sustained throttling is a real risk; measure before committing to four.
 
-## kepyur: use directly or as inspiration
+## kepyur: reference, not code
 
-Use kepyur's native C++ (`native/dsp`, `native/dsp/digital`, `native/radio`) directly, as a forked engine. Write everything else in Go.
+Nathan (2026-12-04) is fine writing the decoders from scratch, using kepyur only as documentation, and porting to another language. Proposed split:
 
-- The digital video decoder alone took kepyur 16+ speed rounds and a Python reference to get right. A Go port would take weeks and run slower (no SIMD auto-vectorisation), which four streams can't afford.
-- Licence: kepyur, wifi-sdr and devourer are GPL-2.0-only. The engine fork stays GPL-2.0. The Go server talks to it over pipes as a separate process, so it can stay MIT.
-- Changes the engine needs:
-  - `Radio::open` takes the first adapter; it needs bus/port selection (wifi-sdr's `Receiver::open` already has it).
-  - The macOS fixes in `patches/kepyur-macos.patch` (see below).
-  - A headless binary: control in as JSON lines on stdin (scan, watch, gain), status JSON out on stderr, frames out on stdout. `kp_live` is most of this already.
+- IQ source (GPL-2.0, separate process): wifi-sdr + devourer, unchanged apart from the macOS patch. The chip bring-up (firmware, RF tables, the on-chip streamer) is large and has nothing to do with decoding, so reimplementing it buys only a licence change. Later it could move behind a shared-memory ring instead of a pipe.
+- Decoders (new, MIT): written from [p4vrx](https://github.com/zerowidth/p4vrx)'s digitalrx decoder and findings, with kepyur's notes as a guide to what works at speed. Our codec is more complete than kepyur's (start-position shifts, all head codes, the last 10 records). For the PHY, kepyur's scattered-pilot channel suits the Wi-Fi adapter's 40 MHz filter even though it lost on the C5.
+- Oracles: kepyur's tools (built from the macOS patch) and digitalrx run on the same recordings, so each new stage can be checked against both. Running them for comparison copies no code.
+- Language for the decoders: Rust is the likely choice, since LLVM vectorises the hot loops (resampler, FFT, IDCT) as it does for kepyur's C++. Go would need assembly or cgo for those loops to stay near 0.3 of a core per stream.
+- Server, web, encoding and integrations: Go, as before.
+- Make it work first: kepyur's engine can run the first end-to-end tests with real adapters while the new decoders are being written.
 
 ## Building kepyur on macOS (done 2026-12-03, no hardware)
 
@@ -120,4 +120,4 @@ flowchart LR
 
 - Which Wi-Fi adapter models, and how many? Must be T3U, T3U Plus or T4U v3 (RTL8812BU).
 - Which hub(s)? Gen 1 (5 Gb/s) or Gen 2 (10 Gb/s)?
-- Is a GPL-2.0 engine in this repo acceptable, with the Go side MIT?
+- Rust or Go for the decoders?
