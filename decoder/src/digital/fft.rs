@@ -1,46 +1,28 @@
 use super::consts::N;
 use num_complex::Complex32 as C32;
-use std::f64::consts::PI;
+use rustfft::{Fft as _, FftPlanner};
+use std::cell::RefCell;
+use std::sync::Arc;
 
-/// Forward 1024-point DFT, numpy's sign convention. Plain radix-2 for now.
+/// Forward 1024-point DFT, numpy's sign convention (rustfft, NEON on Apple silicon).
 pub struct Fft {
-    tw: Vec<C32>,
-    rev: Vec<u16>,
+    plan: Arc<dyn rustfft::Fft<f32>>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Vec<C32>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Fft {
     pub fn new() -> Self {
-        let tw = (0..N / 2)
-            .map(|k| {
-                let a = -2.0 * PI * k as f64 / N as f64;
-                C32::new(a.cos() as f32, a.sin() as f32)
-            })
-            .collect();
-        let bits = N.trailing_zeros();
-        let rev = (0..N).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
-        Fft { tw, rev }
+        Fft { plan: FftPlanner::new().plan_fft_forward(N) }
     }
 
     pub fn run(&self, x: &mut [C32; N]) {
-        for i in 0..N {
-            let r = self.rev[i] as usize;
-            if i < r {
-                x.swap(i, r);
-            }
-        }
-        let mut len = 2;
-        while len <= N {
-            let half = len / 2;
-            let step = N / len;
-            for i in (0..N).step_by(len) {
-                for j in 0..half {
-                    let t = x[i + j + half] * self.tw[j * step];
-                    x[i + j + half] = x[i + j] - t;
-                    x[i + j] += t;
-                }
-            }
-            len <<= 1;
-        }
+        SCRATCH.with_borrow_mut(|s| {
+            s.resize(self.plan.get_inplace_scratch_len(), C32::new(0.0, 0.0));
+            self.plan.process_with_scratch(x, s);
+        });
     }
 }
 
@@ -53,6 +35,7 @@ impl Default for Fft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     #[test]
     fn tone_lands_in_its_bin() {
