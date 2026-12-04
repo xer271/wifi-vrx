@@ -35,7 +35,7 @@ fn decode(raw: &[C32], out: Option<&Path>, verbose: bool) -> [Duration; 9] {
             "samples {} start {} cfo {:.3} Hz ({:+} whole bins) cp {:.4} nsym {} runs {}",
             raw.len(),
             s.start,
-            s.cfo,
+            s.cfo(),
             s.whole_bins,
             s.cp_ratio,
             s.nsym(),

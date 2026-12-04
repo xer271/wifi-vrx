@@ -61,7 +61,7 @@ fn phases(h: &[f32]) -> Vec<[f32; TAPS]> {
 }
 
 /// One output: eight independent sums per component keep the FMA pipes busy instead of waiting on one chain.
-#[inline]
+#[inline(always)]
 fn dot(sr: &[f32], si: &[f32], tp: &[f32; TAPS]) -> C32 {
     let (sr, si) = (&sr[..TAPS], &si[..TAPS]);
     let (mut ar, mut ai) = ([0f32; L], [0f32; L]);
