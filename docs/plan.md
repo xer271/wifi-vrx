@@ -6,6 +6,14 @@
 
 Up to four TP-Link USB Wi-Fi adapters on a Mac, each receiving one analog or digital video channel. Outputs: H.264 to disk (DVR), a web page with channel scan and change, and streams that OBS, FPV Trackside and RotorHazard setups can use.
 
+Guiding principle: the host should do as little work as possible. Make it work first, then make it fast. Known later savings:
+
+- Encode in the engine through VideoToolbox, sending H.264 instead of raw frames over a pipe (raw 960 x 720 x 60 RGB is ~166 MB/s per stream).
+- Have the decoder write NV12 straight into the encoder's buffers rather than RGBX.
+- Encode each stream once and share it between DVR, the web and RTSP; no transcoding.
+- Default to the "Best" antenna mode (about one antenna's CPU) and combine only when a signal is weak.
+- Stream at 20 MS/s for analog channels.
+
 ## How the adapters become receivers
 
 - The T3U, T3U Plus and T4U v3 are all RTL8812BU (RTL8822B baseband) under TP-Link's USB id. The RTL8812AU parts (older T4U v1/v2, T4E) have no capture path and will not work.
