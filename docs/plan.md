@@ -51,8 +51,7 @@ Use kepyur's native C++ (`native/dsp`, `native/dsp/digital`, `native/radio`) dir
 - Licence: kepyur, wifi-sdr and devourer are GPL-2.0-only. The engine fork stays GPL-2.0. The Go server talks to it over pipes as a separate process, so it can stay MIT.
 - Changes the engine needs:
   - `Radio::open` takes the first adapter; it needs bus/port selection (wifi-sdr's `Receiver::open` already has it).
-  - `cores.cpp` uses Linux `sched_setaffinity`; it needs the no-op branch the web build has.
-  - wifi-sdr assembles its on-chip programs with `mipsel-linux-gnu` binutils. On macOS, use Homebrew `llvm` (its `llvm-mc` has the MIPS target) or commit the generated blobs.
+  - The macOS fixes in `patches/kepyur-macos.patch` (see below).
   - A headless binary: control in as JSON lines on stdin (scan, watch, gain), status JSON out on stderr, frames out on stdout. `kp_live` is most of this already.
 
 ## Building kepyur on macOS (done 2026-12-03, no hardware)
@@ -71,6 +70,16 @@ ninja -C build/desktop kp_replay digital_replay kp_live kp_sim wsdr_usbmode
 - The combiner and picture tests pass. `radio_unit` doesn't compile on macOS (it tests Linux affinity).
 - kepyur's recordings aren't public, so decoding hasn't been tested end to end. The first `kp_live --record` from a T3U Plus will be the test input.
 - A C5 capture (191225, 0.2 s, 7-bit) didn't lock in `digital_replay`. That was expected: it's a different front end with a narrow filter.
+
+## Presumptive CPU load from C5 captures (2026-12-03)
+
+kepyur's `digital_replay` locks onto 8 of the ~60 C5 digital video captures (recorded with p4vrx, converted from 8-bit to cs16), despite the C5's narrow filter. `iq-R8-20261118-191442` decodes frames (EVM -12 dB). Each capture is only 0.1 s long, so it was repeated 200 times to give 20 s of signal; the joins cost relocks, and about 25 of 60 frames a second decoded.
+
+- One stream: 3.8x real time on one core, 21 % of a core (user time).
+- Four at once: 2.8x real time each, 26 % of a core each, about 1.05 cores in all. No throttling showed in 7 s of wall time.
+- Per stage on one capture: resampler 44 %, sync + FFT 25 %, equalizer 16 %, block decode and colour 12 %. Block decode is about 1 ms a frame, so a full 60 fps adds about 4 % of a core per stream.
+
+Estimate: ~0.3 of an M4 core per digital video stream at full lock with one antenna, ~1.2 cores for four. That's well inside the budget, if USB transfer overhead on macOS turns out small. Not measured: analog (no captures), libusb at 320 MB/s, encoding, a sustained run of minutes.
 
 ## Architecture
 
