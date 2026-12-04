@@ -1,27 +1,38 @@
+use wvrx::digital::{resample::resample, sync::Sync};
 use std::path::PathBuf;
+use std::time::Instant;
 
 fn main() {
-    let Some(path) = std::env::args().nth(1).map(PathBuf::from) else {
-        eprintln!("usage: wvrx-replay CAPTURE.cs16|CAPTURE.bin");
+    let mut args = std::env::args().skip(1);
+    let Some(path) = args.next().map(PathBuf::from) else {
+        eprintln!("usage: wvrx-replay CAPTURE.cs16|CAPTURE.bin [SKIP_SAMPLES]");
         std::process::exit(2);
     };
-    let samples = wvrx::iq::read(&path).unwrap_or_else(|e| {
+    let skip: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let raw = wvrx::iq::read(&path).unwrap_or_else(|e| {
         eprintln!("{}: {e}", path.display());
         std::process::exit(1);
     });
-    let n = samples.len().max(1) as f64;
-    let (mut sr, mut si, mut p) = (0f64, 0f64, 0f64);
-    for s in &samples {
-        sr += s.re as f64;
-        si += s.im as f64;
-        p += (s.re * s.re + s.im * s.im) as f64;
-    }
+    let raw = &raw[skip.min(raw.len())..];
+    let t0 = Instant::now();
+    let y = resample(raw);
+    let t1 = Instant::now();
+    let s = Sync::new(&y);
+    let runs = s.training_runs();
+    let t2 = Instant::now();
     println!(
-        "samples {} dc {:+.4} {:+.4} rms {:.4} ({:.1} ms at 40 MS/s)",
-        samples.len(),
-        sr / n,
-        si / n,
-        (p / n).sqrt(),
-        samples.len() as f64 / 40e3
+        "samples {} start {} cfo {:.3} Hz ({:+} whole bins) cp {:.4} nsym {} runs {:?}",
+        raw.len(),
+        s.start,
+        s.cfo,
+        s.whole_bins,
+        s.cp_ratio,
+        s.nsym(),
+        runs
+    );
+    println!(
+        "ms: resample {:.1} sync+runs {:.1}",
+        (t1 - t0).as_secs_f64() * 1e3,
+        (t2 - t1).as_secs_f64() * 1e3
     );
 }

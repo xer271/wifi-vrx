@@ -7,3 +7,6 @@ publish = false
 
 [lib]
 name = "wvrx"
+
+[dependencies]
+num-complex = "0.4"

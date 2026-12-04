@@ -1,21 +1,19 @@
 //! Readers for the IQ captures we have: wifi-sdr/kepyur `.cs16` and the C5's 8-bit `.bin` words.
 
+use num_complex::Complex32 as C32;
 use std::io;
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct C32 {
-    pub re: f32,
-    pub im: f32,
-}
-
-/// int16 I, Q interleaved; wifi-sdr stores its 12-bit samples shifted left by 4.
+/// int16 I, Q interleaved; wifi-sdr stores its 12-bit samples shifted left by 4. Scaled so the C5's int8 and
+/// this share units (one int8 step = 1.0).
 pub fn parse_cs16(bytes: &[u8]) -> Vec<C32> {
     bytes
         .chunks_exact(4)
-        .map(|b| C32 {
-            re: i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0,
-            im: i16::from_le_bytes([b[2], b[3]]) as f32 / 32768.0,
+        .map(|b| {
+            C32::new(
+                i16::from_le_bytes([b[0], b[1]]) as f32 / 256.0,
+                i16::from_le_bytes([b[2], b[3]]) as f32 / 256.0,
+            )
         })
         .collect()
 }
@@ -24,10 +22,7 @@ pub fn parse_cs16(bytes: &[u8]) -> Vec<C32> {
 pub fn parse_c5(bytes: &[u8]) -> Vec<C32> {
     bytes
         .chunks_exact(2)
-        .map(|b| C32 {
-            re: b[0] as i8 as f32 / 128.0,
-            im: b[1] as i8 as f32 / 128.0,
-        })
+        .map(|b| C32::new(b[0] as i8 as f32, b[1] as i8 as f32))
         .collect()
 }
 
@@ -47,12 +42,12 @@ mod tests {
     #[test]
     fn cs16_scales_and_signs() {
         let s = parse_cs16(&[0x00, 0x40, 0x00, 0xc0]);
-        assert_eq!(s, vec![C32 { re: 0.5, im: -0.5 }]);
+        assert_eq!(s, vec![C32::new(64.0, -64.0)]);
     }
 
     #[test]
     fn c5_reads_low_byte_as_i() {
         let s = parse_c5(&[0x40, 0xc0]);
-        assert_eq!(s, vec![C32 { re: 0.5, im: -0.5 }]);
+        assert_eq!(s, vec![C32::new(64.0, -64.0)]);
     }
 }
