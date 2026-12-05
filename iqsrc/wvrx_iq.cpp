@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
 //
-//   wvrx-iq --freq 5800 [--rate 20|40] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S]
+//   wvrx-iq --freq 5800 [--rate 40|20] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S]
 //   wvrx-iq --list
 //
 // stdout: frames of a 40-byte header (AVIQ, u16 version 1, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
@@ -90,6 +90,14 @@ double mhz_or_hz(const char *v) {
 std::atomic<bool> level_auto{true};
 constexpr double kLevelLow = 450, kLevelHigh = 900, kLevelFar = 1000;
 
+// The receiver notches its own centre (DC), and FM video crossing it bands at whatever brightness sits there; so
+// at 40 MS/s the centre goes this far above the carrier, and wvrx-live mixes the carrier back down.
+std::atomic<double> carrier{5800e6}, offset_req{-1};
+double offset_for(int rate_sel) {
+  const double o = offset_req.load();
+  return o >= 0 ? o : rate_sel <= 1 ? 10e6 : 0;
+}
+
 int rate_sel_of(double msps) { return msps > 30 ? 1 : 2; }
 
 void control(Receiver &rx) {
@@ -103,7 +111,7 @@ void control(Receiver &rx) {
       continue;
     const std::string c = cmd;
     if (c == "freq" && n == 2)
-      s.freq = v < 1e5 ? v * 1e6 : v;
+      carrier = v < 1e5 ? v * 1e6 : v;
     else if (c == "gain" && n == 2)
       s.gain_db = v, s.agc = false, level_auto = false;
     else if (c == "agc")
@@ -116,6 +124,7 @@ void control(Receiver &rx) {
       std::fprintf(stderr, "{\"ev\":\"error\",\"error\":\"unknown command\"}\n");
       continue;
     }
+    s.freq = carrier + offset_for(s.rate_sel);
     rx.set(s);
   }
 }
@@ -214,8 +223,7 @@ bool pick(int &bus, std::string &port) {
 int main(int argc, char **argv) {
   std::signal(SIGPIPE, SIG_IGN);
   RxSettings set;
-  set.freq = 5800e6;
-  set.rate_sel = 2;
+  set.rate_sel = 1;
   set.gain_db = 20;
   int bus = -1;
   std::string port;
@@ -224,7 +232,8 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
     const char *v = i + 1 < argc ? argv[i + 1] : "";
-    if (k == "--freq") set.freq = mhz_or_hz(v), i++;
+    if (k == "--freq") carrier = mhz_or_hz(v), i++;
+    else if (k == "--offset") offset_req = mhz_or_hz(v), i++;
     else if (k == "--rate") set.rate_sel = rate_sel_of(std::strtod(v, nullptr)), i++;
     else if (k == "--gain") set.gain_db = std::strtod(v, nullptr), level_auto = false, i++;
     else if (k == "--agc") set.agc = true, level_auto = false;
@@ -238,7 +247,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     else {
-      std::fprintf(stderr, "usage: wvrx-iq --freq MHZ [--rate 20|40] [--gain DB | --agc] [--path a|b] [--bus N --port P] "
+      std::fprintf(stderr, "usage: wvrx-iq --freq MHZ [--rate 40|20] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] "
                            "[--seconds S] | --list\n");
       return 2;
     }
@@ -253,6 +262,7 @@ int main(int argc, char **argv) {
   }
   Receiver rx(std::make_shared<Logger>());
   try {
+    set.freq = carrier + offset_for(set.rate_sel);
     rx.open(kPid8812bu, set, bus, port);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "{\"ev\":\"open\",\"ok\":0,\"error\":\"%s\"}\n", e.what());
@@ -333,7 +343,7 @@ int main(int argc, char **argv) {
     h.samples = static_cast<uint32_t>(words);
     h.seq = s.meta.seq;
     h.fs = s.meta.fs;
-    h.shift_hz = s.meta.shift_hz;
+    h.shift_hz = carrier - s.meta.centre_hz;
     tail.store(t + 1, std::memory_order_release);
     if (!write_all(&h, sizeof h) || !write_all(out.data(), words * 4))
       break;
