@@ -24,6 +24,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <mach-o/dyld.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -193,32 +195,39 @@ std::vector<Adapter> adapters() {
 }
 
 // libusb_exit deadlocks on macOS when the device detaches during it, which the switch makes it do; so the request
-// runs in a child that is killed once it has answered.
+// runs in a child that is killed once it has answered. The child execs a fresh wvrx-iq, since macOS forbids
+// CoreFoundation (which libusb has already used here) after a bare fork.
 Usb3Switch switch_usb3(int bus, const std::string &port, std::string &why) {
+  char self[4096];
+  uint32_t size = sizeof self;
   int fd[2];
-  if (pipe(fd) != 0)
+  if (_NSGetExecutablePath(self, &size) != 0 || pipe(fd) != 0)
     return Usb3Switch::Failed;
+  const std::string bus_s = std::to_string(bus);
   const pid_t pid = fork();
   if (pid == 0) {
     close(fd[0]);
-    std::string w;
-    const Usb3Switch r = request_usb3(kPid8812bu, bus, port, &w);
-    const std::string msg = std::to_string(static_cast<int>(r)) + " " + w;
-    (void)!write(fd[1], msg.data(), msg.size());
-    close(fd[1]);
-    _exit(0);
+    dup2(fd[1], 1);
+    execl(self, self, "--usb3-request", bus_s.c_str(), port.c_str(), static_cast<char *>(nullptr));
+    _exit(127);
   }
   close(fd[1]);
-  // A pipe write is atomic below PIPE_BUF, so the whole answer arrives in one read.
+  // A pipe write is atomic below PIPE_BUF, so the whole answer arrives in one read. The request can deadlock
+  // before answering; then the adapter leaving its USB 2 address is the answer.
   char buf[512];
-  const ssize_t n = pid > 0 ? read(fd[0], buf, sizeof buf - 1) : -1;
+  pollfd pfd{fd[0], POLLIN, 0};
+  const ssize_t n = pid > 0 && poll(&pfd, 1, 5000) == 1 ? read(fd[0], buf, sizeof buf - 1) : -1;
   close(fd[0]);
   if (pid > 0) {
     kill(pid, SIGKILL);
     waitpid(pid, nullptr, 0);
   }
-  if (n <= 0)
-    return Usb3Switch::Failed;
+  if (n <= 0) {
+    const auto all = adapters();
+    const bool gone = std::none_of(all.begin(), all.end(), [&](const Adapter &a) { return a.bus == bus && a.port == port && !a.superspeed; });
+    why = gone ? "no answer, but it left USB 2" : "no answer";
+    return pid > 0 && gone ? Usb3Switch::Requested : Usb3Switch::Failed;
+  }
   buf[n] = 0;
   char *rest = nullptr;
   const long r = std::strtol(buf, &rest, 10);
@@ -260,6 +269,13 @@ int main(int argc, char **argv) {
   std::signal(SIGTERM, [](int) { stop_req = 1; });
   RxSettings set;
   bool usb3_only = false;
+  if (argc == 4 && std::string(argv[1]) == "--usb3-request") {
+    std::string w;
+    const Usb3Switch r = request_usb3(kPid8812bu, std::atoi(argv[2]), argv[3], &w);
+    const std::string msg = std::to_string(static_cast<int>(r)) + " " + w;
+    (void)!write(1, msg.data(), msg.size());
+    _exit(0);
+  }
   set.rate_sel = 2;
   set.gain_db = 20;
   int bus = -1;
