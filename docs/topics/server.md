@@ -29,6 +29,15 @@ The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers wit
 - With more channels than receivers, the extra channels go untuned and the log says so.
 - The web page header shows the race and its channels, or FPV Trackside's error.
 
+## RotorHazard
+
+`rotorhazard/wvrx_vrxc` is a RotorHazard (4.x, RHAPI 1.7) VRx control plugin. Copy or link it into the `plugins` folder of RotorHazard's data directory and restart RotorHazard; the server address goes in Settings, "wifi-vrx" (default http://localhost:8090).
+
+- Each wvrx-server receiver becomes a VRx device for one seat: rx1 for seat 1, rx2 for seat 2, and so on.
+- When a seat's frequency changes, its receiver is retuned with `PUT /api/receivers/{id}/channel` and the frequency in MHz. A seat set to off leaves its receiver alone.
+- RotorHazard polls VRx status every few seconds while its web page is open; the plugin then mirrors the receivers (lock state, channel) and tunes any new receiver to its seat at once.
+- Tested on 2026-12-05 against RotorHazard from source with 4 mock nodes and 4 fake receivers: start-up tuned all four seats, and a seat 2 change to R4 retuned rx2.
+
 ## Pipeline
 
 Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_videotoolbox, baseline, no B-frames, 2 s GOP, 6 Mb/s) publishing to `rtsp://127.0.0.1:8554/rxN`. A retune is `freq CH` on wvrx-iq's stdin, with no restart. When any process exits, the others are stopped and the pipeline restarts after 1 s, doubling to 10 s; a run over 10 s resets the pause.

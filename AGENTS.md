@@ -6,6 +6,7 @@ An event FPV video receiver built from TP-Link RTL8812BU USB Wi-Fi adapters on a
 
 - `decoder/`: Rust decoders (digital video and analog) and their tools (`wvrx-replay`, `wvrx-analog`, `wvrx-live`, `wvrx-iq-replay`).
 - `server/`: `wvrx-server`, which runs a pipeline per adapter and serves a web page, JSON API and RTSP (via mediamtx).
+- `rotorhazard/`: a RotorHazard VRx control plugin that drives the server's API.
 - `iqsrc/`: `wvrx-iq`, the adapter's I/Q source on stdout, built against wifi-sdr (GPL-2.0, separate process).
 - `patches/`: macOS patches for wifi-sdr and kepyur.
 - `docs/`: knowledge. Start at `docs/INDEX.md`.

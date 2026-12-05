@@ -1,0 +1,13 @@
+{
+    "name": "VRx Control: wifi-vrx",
+    "author": "wifi-vrx",
+    "author_uri": null,
+    "description": "Tunes wifi-vrx (wvrx-server) receivers to their seats' frequencies",
+    "info_uri": null,
+    "license": "MIT",
+    "license_uri": null,
+    "version": "0.1.0",
+    "required_rhapi_version": "1.7",
+    "update_uri": null,
+    "text_domain": null
+}
