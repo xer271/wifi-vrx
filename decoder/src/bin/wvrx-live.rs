@@ -1,11 +1,12 @@
-//! Live analog video: an AVIQ stream (wvrx-iq, or wvrx-iq-replay) on stdin, raw yuv422p fields (each line twice)
-//! on stdout, a status line a second on stderr.
+//! Live analog video: an AVIQ stream (wvrx-iq, or wvrx-iq-replay) on stdin, raw yuv422p frames (one per field,
+//! deinterlaced) on stdout, a status line a second on stderr.
 //!
 //!   wvrx-iq --freq 5800 | wvrx-live | ffplay -f rawvideo -pixel_format yuv422p -video_size 720x480 -framerate 59.94 -
 
 use wvrx::analog::{
+    post::Post,
     demod::{Demod, Halfband},
-    video::{self, Field, NTSC, Standard},
+    video::{self, NTSC, Standard},
 };
 use wvrx::aviq::read_frame;
 use num_complex::Complex32 as C32;
@@ -36,25 +37,16 @@ impl Nco {
     }
 }
 
-fn write_field(out: &mut impl Write, f: &Field) -> std::io::Result<()> {
-    let w = video::WIDTH;
-    let mut b = Vec::with_capacity(4 * w * f.std.lines);
-    for row in f.y.chunks(w) {
-        b.extend_from_slice(row);
-        b.extend_from_slice(row);
-    }
-    for plane in [&f.cb, &f.cr] {
-        for row in plane.chunks(w / 2) {
-            b.extend_from_slice(row);
-            b.extend_from_slice(row);
-        }
-    }
-    out.write_all(&b)?;
+fn write_frame(out: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
+    out.write_all(data)?;
     out.flush()
 }
 
-fn blank(std: &'static Standard) -> Field {
-    Field::new(std, 0)
+fn blank(std: &Standard) -> Vec<u8> {
+    let n = video::WIDTH * 2 * std.lines;
+    let mut b = vec![16u8; n];
+    b.resize(2 * n, 128);
+    b
 }
 
 fn main() {
@@ -67,6 +59,8 @@ fn main() {
     let mut nco = Nco { hz: 0.0, fs: 20e6, rot: C32::new(1.0, 0.0) };
     let mut generation = None;
     let mut std: &'static Standard = &NTSC;
+    let mut post = Post::new();
+    post.tnr = std::env::var("WVRX_TNR").map_or(true, |v| v != "0");
     // Input time, in fields' worth, since the last field went out: past two, send a blank one to keep players going.
     let (mut since_field, mut fields_s, mut drops) = (0.0f64, Second::default(), 0u64);
     let mut cpu = std::time::Duration::ZERO;
@@ -107,13 +101,14 @@ fn main() {
             fields_s.fields += 1;
             fields_s.clicks += fl.clicks;
             fields_s.noise = fl.noise;
-            if video_out && write_field(&mut out, &fl).is_err() {
+            let frame = post.frame(fl);
+            if video_out && write_frame(&mut out, &frame.data).is_err() {
                 return;
             }
         }
         if since_field > 2.0 {
             since_field -= 1.0;
-            if video_out && write_field(&mut out, &blank(std)).is_err() {
+            if video_out && write_frame(&mut out, &blank(std)).is_err() {
                 return;
             }
         }

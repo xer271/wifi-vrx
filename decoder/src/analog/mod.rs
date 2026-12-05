@@ -3,3 +3,4 @@
 pub mod demod;
 pub mod video;
 pub mod chroma;
+pub mod post;
