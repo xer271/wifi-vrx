@@ -54,12 +54,24 @@ Same method, VTX on R3. The AGC's first second (overloaded at 20 dB) inflates cl
 | +8 | 4.07, 3.43 | 0.2, then 16 on a second run | fails: sync tip 13 MHz below the centre |
 | -7 | 0.47, 0.02 | 0.4 to 0.6 | clean |
 
+### R8 (5917 MHz), 2026-12-05
+
+Fixed 13 dB, level 495 to 520. The automatic centre is 5910 (-7 MHz).
+
+| D (MHz) | clicks per field | noise (levels) |
+|---|---|---|
+| -7 (auto) | 0.00 | 0.6 |
+| +8 | 0.00 | 0.2 |
+| +3 | 0.00 | 0.2 |
+
++8 held lock on R8, unlike R3, so the sync tip edge at 13 MHz is marginal rather than a hard limit; -7 is clean on both. Running wvrx-iq and wvrx-live together for 10 s at 20 MS/s used 2.7 s and 3.1 s of CPU.
+
 ## Verdict
 
-Adopted for `--rate 20`: wvrx-iq picks the first grid point at least 4 MHz above the carrier, and when that is 8 MHz or more, the one 15 MHz lower instead (D = -7 for the channels where +8 would apply). 40 MS/s with D = +10 stays the default until the larger offsets are tested.
+Adopted for `--rate 20`: wvrx-iq picks the first grid point at least 4 MHz above the carrier, and when that is 8 MHz or more, the one 15 MHz lower instead (D = -7 for the channels where +8 would apply). 20 MS/s became the default on 2026-12-05, so a USB 3 Gen 2 hub carries four adapters; `--rate 40` keeps D = +10.
 
 By Raceband channel that gives D = 7 (R1, R6), 5 (R2, R7), -7 (R3, R8), 6 (R4) and 4 (R5). Measured clean: +6 (R4), +7 and -8 (R1), -7 (R3). +4 and +5 sit between measured-clean points.
 
 ## Next
 
-Decide whether 20 MS/s becomes the default (two adapters per USB hub become four). Check +4 (R5) when convenient.
+Check +4 (R5) when convenient. Run four adapters on one hub.

@@ -14,7 +14,7 @@ That runs `wvrx-iq --freq 5769 | wvrx-live | ffplay`. `ARGS='--gain 12'` goes to
 
 ```mermaid
 flowchart LR
-  A[adapter 40 MS/s, centre 10 MHz off] --> I[wvrx-iq: unpack, host AGC]
+  A[adapter 20 MS/s, centre 4 to 7 MHz off] --> I[wvrx-iq: unpack, host AGC]
   I -- AVIQ on stdout --> M[wvrx-live: NCO, FM demod]
   M --> S[sync lock, line count]
   S --> C[line comb: chroma and luma]
@@ -23,7 +23,7 @@ flowchart LR
 ```
 
 - AVIQ frames: a 40-byte header (`AVIQ`, version, flags with bit 0 for a dropped bank, generation, samples, seq, fs, shift_hz) and int16 I/Q.
-- Tuning: the receiver notches its own centre frequency, and FM video crossing it bands at that brightness. wvrx-iq runs 40 MS/s with the centre 10 MHz above the carrier (`--offset MHZ`). At `--rate 20` the adapter tunes on a 5 MHz grid, so the centre goes 4 to 7 MHz above the carrier (above white), or 7 MHz below it (under the sync tip) for R3, R8 and other channels where +8 is the only point above white; +8 loses lock (3 to 4 clicks per field) and writes the carrier's shift in each frame for wvrx-live's NCO.
+- Tuning: the receiver notches its own centre frequency, and FM video crossing it bands at that brightness. wvrx-iq runs 20 MS/s by default, where the adapter tunes on a 5 MHz grid: the centre goes 4 to 7 MHz above the carrier (notch above white), or 7 MHz below it (notch under the sync tip) where the only point above white is +8 (R3, R8). `--rate 40` puts the centre 10 MHz above instead; `--offset MHZ` overrides either. wvrx-iq writes the carrier's shift in each frame for wvrx-live's NCO.
 - Gain: wvrx-iq keeps the rms I/Q magnitude between 450 and 900, because the front end compresses past about 1100 and that shows as colour noise. The chip's AGC hunts on FM video. `--gain` or `--agc` turns host control off.
 - Demod: NCO to the carrier, halfband to 20 MS/s, DC removal, polynomial atan2 discriminator, 4.6 MHz low-pass.
 - Video: sync polarity and standard from pulse spacing, a line clock on hsync falling edges, vsync parity from broad pulses, back-porch clamp, Catmull-Rom sampling at 720 pixels.
@@ -37,7 +37,7 @@ flowchart LR
 
 ## Costs
 
-At 40 MS/s: wvrx-live about 40 % of an M4 core, wvrx-iq about 40 % (mostly system time moving 160 MB/s of int16 through the pipe). USB 320 MB/s per adapter.
+At 20 MS/s: wvrx-live about 30 % of an M4 core, wvrx-iq about 26 % (mostly system time on the pipe). USB 160 MB/s per adapter, so four per USB 3 Gen 2 hub. At 40 MS/s: wvrx-live about 40 %, wvrx-iq about 40 %, USB 320 MB/s, two per hub.
 
 ## Open
 
