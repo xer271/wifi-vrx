@@ -112,8 +112,11 @@ struct Lock {
     chroma: Option<Chroma>,
     /// Luma filter.
     yh: Vec<f32>,
-    /// The last line's U + jV per chroma pixel, raw, for the two-line comb; empty at a field's start.
+    /// The last line's U + jV per chroma pixel, for lines that hold it across a click; empty at a field's start.
     prev_uv: Vec<C32>,
+    /// The last line's segment and its start against that line's leading edge, for the line comb; empty at a
+    /// field's start.
+    prev_seg: (Vec<f32>, f64),
     /// Sum of the tip's variance over the field's lines, and their count.
     noise: (f32, u32),
 }
@@ -121,6 +124,7 @@ struct Lock {
 pub struct Decoder {
     seg: Vec<f32>,
     tipseg: (Vec<f32>, Vec<f32>),
+    comb: Vec<f32>,
     uv: Vec<C32>,
     line: chroma::Line,
     buf: Vec<f32>,
@@ -155,8 +159,9 @@ impl Decoder {
         Decoder {
             seg: vec![],
             tipseg: (vec![], vec![]),
+            comb: vec![],
             uv: vec![],
-            line: chroma::Line { y: vec![], uv: vec![] },
+            line: chroma::Line { y: vec![], uv: vec![], band: vec![] },
             buf: vec![],
             b0: 0,
             lock: None,
@@ -242,6 +247,7 @@ impl Decoder {
                             None => kaiser_sinc(25, 3.0e6 / FS, 5.0),
                         },
                         prev_uv: vec![],
+                        prev_seg: (vec![], 0.0),
                         noise: (0.0, 0),
                     });
                     return true;
@@ -316,6 +322,7 @@ impl Decoder {
                 l.line = Some(0);
                 l.field = Some(Field::new(std, parity));
                 l.prev_uv.clear();
+                l.prev_seg.0.clear();
                 l.noise = (0.0, 0);
             }
             l.in_vsync = vs;
@@ -348,21 +355,39 @@ impl Decoder {
                     l.noise.0 += tc.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / tc.len() as f32;
                     l.noise.1 += 1;
                     let ln = &mut self.line;
-                    chroma::fir(&self.seg, &l.yh, &mut ln.y);
                     let t0 = t0 - i0 as f64;
-                    let dst = &mut f.y[row * WIDTH..(row + 1) * WIDTH];
-                    for (j, p) in dst.iter_mut().enumerate() {
-                        let x = catmull_rom(&ln.y, t0 + j as f64 * step);
-                        *p = (16.0 + 219.0 * x * frac).clamp(0.0, 255.0) as u8;
-                    }
                     let mut colour = None;
                     if let Some(c) = l.chroma.as_mut() {
+                        // The line comb: a line and the one before, a line period apart, carry the same luma and the
+                        // subcarrier half a cycle apart, so half their difference is chroma and vertical detail.
+                        let off = i0 as f64 - e0;
+                        let comb = &mut self.comb;
+                        comb.clear();
+                        let (ps, poff) = (&l.prev_seg.0, l.prev_seg.1);
+                        comb.extend(self.seg.iter().enumerate().map(|(k, &x)| {
+                            let t = off + k as f64 - poff;
+                            if t >= 1.0 && t + 3.0 < ps.len() as f64 { 0.5 * (x - catmull_rom(ps, t)) } else { x }
+                        }));
+                        l.prev_seg.0.clone_from(&self.seg);
+                        l.prev_seg.1 = off;
                         let b0 = 2 * chroma::DELAY;
-                        c.line(&self.seg, self.b0 + i0 as u64, b0..b0 + ((std.porch.1 - std.porch.0) * us) as usize, ln);
+                        c.line(comb, self.b0 + i0 as u64, b0..b0 + ((std.porch.1 - std.porch.0) * us) as usize, ln);
                         // Colour gain from the burst (nominally 20 % of black to white); no colour without one.
                         if c.burst.norm() * frac > 0.05 {
                             colour = Some(0.2 / c.burst.norm());
                         }
+                        // Luma is the composite less the chroma band, which keeps vertical detail out of it.
+                        for (x, b) in comb.iter_mut().zip(self.seg.iter().zip(&ln.band)) {
+                            *x = b.0 - b.1;
+                        }
+                        chroma::fir(comb, &l.yh, &mut ln.y);
+                    } else {
+                        chroma::fir(&self.seg, &l.yh, &mut ln.y);
+                    }
+                    let dst = &mut f.y[row * WIDTH..(row + 1) * WIDTH];
+                    for (j, p) in dst.iter_mut().enumerate() {
+                        let x = catmull_rom(&ln.y, t0 + j as f64 * step);
+                        *p = (16.0 + 219.0 * x * frac).clamp(0.0, 255.0) as u8;
                     }
                     if let Some(acc) = colour {
                         let uv = &mut self.uv;
@@ -386,15 +411,7 @@ impl Decoder {
                         if click && !prev.is_empty() {
                             uv.copy_from_slice(prev);
                         } else if !click {
-                            // Luma that leaks into chroma flips sign line to line against the subcarrier, while
-                            // chroma doesn't, so a two-line average cancels it.
-                            if prev.is_empty() {
-                                prev.extend_from_slice(uv);
-                            } else {
-                                for (u, p) in uv.iter_mut().zip(prev.iter_mut()) {
-                                    (*u, *p) = (0.5 * (*u + *p), *u);
-                                }
-                            }
+                            prev.clone_from(uv);
                         }
                         let (cb, cr) = (&mut f.cb[row * WIDTH / 2..], &mut f.cr[row * WIDTH / 2..]);
                         for (q, uv) in uv.iter().enumerate() {

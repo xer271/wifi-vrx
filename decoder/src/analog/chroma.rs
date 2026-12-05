@@ -1,6 +1,6 @@
-//! NTSC colour and luma for one line. Luma is low-passed with a null at the subcarrier rather than taken as the
-//! composite less re-modulated chroma: FM noise rises with frequency, so the band near the subcarrier is mostly
-//! noise either way. Chroma is demodulated against the subcarrier and kept to about ±0.5 MHz, for the same reason.
+//! NTSC colour for one line, from the line comb's chroma (half the difference from the line before, where luma
+//! cancels and chroma adds): demodulated against the subcarrier, then kept to about ±0.5 MHz for the picture, since
+//! FM noise rises with frequency, and to ±1.3 MHz re-modulated for taking chroma out of luma.
 
 use super::demod::{FS, kaiser_sinc};
 use num_complex::Complex32 as C32;
@@ -10,6 +10,8 @@ use std::f64::consts::PI;
 pub const DEC: usize = 4;
 const TAPS: usize = 65;
 pub const DELAY: usize = TAPS / 2;
+const WTAPS: usize = 33;
+const WDELAY: usize = WTAPS / 2;
 const YTAPS: usize = 25;
 
 pub struct Chroma {
@@ -17,9 +19,11 @@ pub struct Chroma {
     /// e^(-jωk) for k past any segment's length.
     mix: Vec<C32>,
     h: Vec<f32>,
+    hw: Vec<f32>,
     /// The mixed segment split by phase: ph[p] holds samples p, p + DEC, ..., real then imaginary.
     ph: [(Vec<f32>, Vec<f32>); DEC],
     acc: (Vec<f32>, Vec<f32>),
+    wide: Vec<C32>,
     /// The burst, smoothed over lines, against the stream's own time base (the subcarrier runs on through each line).
     pub burst: C32,
 }
@@ -29,9 +33,12 @@ pub struct Line {
     pub y: Vec<f32>,
     /// U + jV in composite units, every DEC samples, the first at segment sample DELAY.
     pub uv: Vec<C32>,
+    /// The chroma band (±1.3 MHz around the subcarrier) of each segment sample, zero outside WDELAY..len - WDELAY.
+    pub band: Vec<f32>,
 }
 
-/// About 3 dB down at 1.8 MHz and 17 dB at 3 MHz, with a null at fsc.
+/// About 3 dB down at 1.8 MHz and 17 dB at 3 MHz, with a null at fsc: what the comb leaves of chroma, and the FM
+/// noise that rises toward it.
 pub fn luma_filter(fsc: f64) -> Vec<f32> {
     let w = 2.0 * PI * fsc / FS;
     let notch = [1.0, -2.0 * w.cos(), 1.0];
@@ -74,11 +81,11 @@ impl Chroma {
                 C32::new(p.cos() as f32, p.sin() as f32)
             })
             .collect();
-        Chroma { fsc, mix, h: kaiser_sinc(TAPS, 0.6e6 / FS, 5.0), ph: Default::default(), acc: (vec![], vec![]), burst: C32::new(0.0, 0.0) }
+        Chroma { fsc, mix, h: kaiser_sinc(TAPS, 0.6e6 / FS, 5.0), hw: kaiser_sinc(WTAPS, 1.3e6 / FS, 5.0), wide: vec![], ph: Default::default(), acc: (vec![], vec![]), burst: C32::new(0.0, 0.0) }
     }
 
-    /// x: the segment, sign-corrected composite, whose first sample has stream index n0; burst: its range within x.
-    /// Only uv is written: luma comes from luma_filter.
+    /// x: the comb's chroma for a segment whose first sample has stream index n0; burst: its range within x. Writes
+    /// out.uv and out.band.
     pub fn line(&mut self, x: &[f32], n0: u64, burst: std::ops::Range<usize>, out: &mut Line) {
         let ph = -2.0 * PI * (self.fsc / FS * n0 as f64).fract();
         let r0 = C32::new(ph.cos() as f32, ph.sin() as f32);
@@ -102,22 +109,39 @@ impl Chroma {
         // Burst sits on -U, so U + jV = -C conj(burst)/|burst|, C being V - jU.
         let rot = -self.burst.conj() / self.burst.norm().max(1e-9);
         let nd = (n - TAPS) / DEC + 1;
-        // Output j is Σ h[t] x[DEC j + t]; tap t reads phase t % DEC from j + t / DEC, so each tap is a contiguous
-        // run across all outputs and vectorises.
-        let (ar, ai) = (&mut self.acc.0, &mut self.acc.1);
-        ar.clear();
-        ar.resize(nd, 0.0);
-        ai.clear();
-        ai.resize(nd, 0.0);
-        for (t, &c) in self.h.iter().enumerate() {
-            let (pr, pi) = &self.ph[t % DEC];
-            let o = t / DEC;
-            for ((r, i), (&xr, &xi)) in ar.iter_mut().zip(ai.iter_mut()).zip(pr[o..o + nd].iter().zip(&pi[o..o + nd])) {
-                *r += c * xr;
-                *i += c * xi;
-            }
-        }
+        decimate(&self.ph, &self.h, nd, &mut self.acc);
         out.uv.clear();
-        out.uv.extend(ar.iter().zip(ai.iter()).map(|(&r, &i)| C32::new(r, i) * rot));
+        out.uv.extend(self.acc.0.iter().zip(&self.acc.1).map(|(&r, &i)| C32::new(r, i) * rot));
+        // The wide band, re-modulated: chroma = Re(C e^(jωk)), C interpolated between grid points.
+        let nw = (n - WTAPS) / DEC + 1;
+        decimate(&self.ph, &self.hw, nw, &mut self.acc);
+        self.wide.clear();
+        self.wide.extend(self.acc.0.iter().zip(&self.acc.1).map(|(&r, &i)| C32::new(r, i)));
+        out.band.clear();
+        out.band.resize(n, 0.0);
+        for k in WDELAY..WDELAY + DEC * (nw - 1) {
+            let j = (k - WDELAY) / DEC;
+            let f = ((k - WDELAY) % DEC) as f32 / DEC as f32;
+            let c = self.wide[j] * (1.0 - f) + self.wide[j + 1] * f;
+            out.band[k] = (c * (self.mix[k] * r0).conj()).re;
+        }
+    }
+}
+
+/// Output j is Σ h[t] x[DEC j + t], with x split by phase; tap t reads phase t % DEC from j + t / DEC, so each tap is a
+/// contiguous run across all outputs and vectorises.
+fn decimate(ph: &[(Vec<f32>, Vec<f32>); DEC], h: &[f32], nd: usize, acc: &mut (Vec<f32>, Vec<f32>)) {
+    let (ar, ai) = (&mut acc.0, &mut acc.1);
+    ar.clear();
+    ar.resize(nd, 0.0);
+    ai.clear();
+    ai.resize(nd, 0.0);
+    for (t, &c) in h.iter().enumerate() {
+        let (pr, pi) = &ph[t % DEC];
+        let o = t / DEC;
+        for ((r, i), (&xr, &xi)) in ar.iter_mut().zip(ai.iter_mut()).zip(pr[o..o + nd].iter().zip(&pi[o..o + nd])) {
+            *r += c * xr;
+            *i += c * xi;
+        }
     }
 }
