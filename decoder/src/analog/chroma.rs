@@ -17,7 +17,9 @@ pub struct Chroma {
     /// e^(-jωk) for k past any segment's length.
     mix: Vec<C32>,
     h: Vec<f32>,
-    b: Vec<C32>,
+    /// The mixed segment split by phase: ph[p] holds samples p, p + DEC, ..., real then imaginary.
+    ph: [(Vec<f32>, Vec<f32>); DEC],
+    acc: (Vec<f32>, Vec<f32>),
     /// The burst, smoothed over lines, against the stream's own time base (the subcarrier runs on through each line).
     pub burst: C32,
 }
@@ -52,8 +54,14 @@ pub fn fir(x: &[f32], h: &[f32], out: &mut Vec<f32>) {
     if x.len() < h.len() {
         return;
     }
-    for (k, o) in out[d..x.len() - d].iter_mut().enumerate() {
-        *o = x[k..k + h.len()].iter().zip(h).map(|(a, b)| a * b).sum();
+    // Tap by tap across all outputs, so the inner loop vectorises.
+    let n = x.len() + 1 - h.len();
+    let o = &mut out[d..d + n];
+    o.fill(0.0);
+    for (t, &c) in h.iter().enumerate() {
+        for (v, &a) in o.iter_mut().zip(&x[t..t + n]) {
+            *v += c * a;
+        }
     }
 }
 
@@ -66,7 +74,7 @@ impl Chroma {
                 C32::new(p.cos() as f32, p.sin() as f32)
             })
             .collect();
-        Chroma { fsc, mix, h: kaiser_sinc(TAPS, 0.6e6 / FS, 5.0), b: vec![], burst: C32::new(0.0, 0.0) }
+        Chroma { fsc, mix, h: kaiser_sinc(TAPS, 0.6e6 / FS, 5.0), ph: Default::default(), acc: (vec![], vec![]), burst: C32::new(0.0, 0.0) }
     }
 
     /// x: the segment, sign-corrected composite, whose first sample has stream index n0; burst: its range within x.
@@ -75,19 +83,41 @@ impl Chroma {
         let ph = -2.0 * PI * (self.fsc / FS * n0 as f64).fract();
         let r0 = C32::new(ph.cos() as f32, ph.sin() as f32);
         let n = x.len();
-        self.b.clear();
-        self.b.extend(x.iter().zip(&self.mix).map(|(&v, &m)| m * r0 * (2.0 * v)));
-        let bl = burst.len() as f32;
-        let b: C32 = self.b[burst].iter().sum::<C32>() / bl;
+        for p in &mut self.ph {
+            p.0.clear();
+            p.1.clear();
+        }
+        let mut b = C32::new(0.0, 0.0);
+        for (k, (&v, &m)) in x.iter().zip(&self.mix).enumerate() {
+            let c = m * r0 * (2.0 * v);
+            if burst.contains(&k) {
+                b += c;
+            }
+            let p = &mut self.ph[k % DEC];
+            p.0.push(c.re);
+            p.1.push(c.im);
+        }
+        let b = b / burst.len() as f32;
         self.burst += (b - self.burst) * 0.3;
         // Burst sits on -U, so U + jV = -C conj(burst)/|burst|, C being V - jU.
         let rot = -self.burst.conj() / self.burst.norm().max(1e-9);
         let nd = (n - TAPS) / DEC + 1;
+        // Output j is Σ h[t] x[DEC j + t]; tap t reads phase t % DEC from j + t / DEC, so each tap is a contiguous
+        // run across all outputs and vectorises.
+        let (ar, ai) = (&mut self.acc.0, &mut self.acc.1);
+        ar.clear();
+        ar.resize(nd, 0.0);
+        ai.clear();
+        ai.resize(nd, 0.0);
+        for (t, &c) in self.h.iter().enumerate() {
+            let (pr, pi) = &self.ph[t % DEC];
+            let o = t / DEC;
+            for ((r, i), (&xr, &xi)) in ar.iter_mut().zip(ai.iter_mut()).zip(pr[o..o + nd].iter().zip(&pi[o..o + nd])) {
+                *r += c * xr;
+                *i += c * xi;
+            }
+        }
         out.uv.clear();
-        out.uv.extend((0..nd).map(|j| {
-            let w = &self.b[DEC * j..DEC * j + TAPS];
-            let c: C32 = w.iter().zip(&self.h).map(|(v, &t)| v * t).sum();
-            c * rot
-        }));
+        out.uv.extend(ar.iter().zip(ai.iter()).map(|(&r, &i)| C32::new(r, i) * rot));
     }
 }
