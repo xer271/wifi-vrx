@@ -4,6 +4,27 @@ An FPV video receiver for events, built from TP-Link Archer USB Wi-Fi adapters o
 
 Status: live analog NTSC works on one adapter at 20 MS/s. The digital video decoder works on recorded captures and has not yet run live.
 
+## How it fits together
+
+Each adapter gets its own pipeline of separate processes joined by pipes. `wvrx-iq` owns the adapter and takes control commands (channel, gain) on stdin; `wvrx-live` decodes; the picture leaves as raw frames.
+
+```mermaid
+flowchart LR
+  subgraph USB
+    A1[Wi-Fi adapter]
+  end
+  subgraph rx[one pipeline per adapter]
+    IQ["wvrx-iq<br/>(GPL-2.0, wifi-sdr)<br/>tune, gain, I/Q out"]
+    LV["wvrx-live<br/>FM demod, sync,<br/>colour, TNR, deinterlace"]
+    IQ -- "AVIQ frames<br/>(int16 I/Q, 20 MS/s)" --> LV
+  end
+  A1 -- "bulk USB<br/>160 MB/s" --> IQ
+  LV -- "720x480 yuv422p<br/>59.94 fps" --> OUT[ffplay today]
+  IQ -. "status JSON (stderr)" .-> S[(status)]
+  LV -. "status JSON (stderr)" .-> S
+  C[control] -- "freq R4, gain 12 (stdin)" --> IQ
+```
+
 ## Hardware
 
 - A Mac with USB 3 (developed on an M4 MacBook Air).
