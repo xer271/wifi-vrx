@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wifi-vrx</title>
+<style>
+  :root { color-scheme: dark; --bg: #111316; --card: #1b1e23; --line: #2c3038; --text: #e6e8eb; --muted: #8b929c; --accent: #4f9cf9; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  header span { color: var(--muted); }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; padding: 16px 20px; }
+  .rx { background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .top { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+  .id { color: var(--muted); font-weight: 600; }
+  .ch { font-size: 22px; font-weight: 700; letter-spacing: 0.5px; }
+  .mhz { color: var(--muted); }
+  .pill { margin-left: auto; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--line); }
+  .pill.ok { background: color-mix(in srgb, var(--ok) 22%, transparent); color: var(--ok); }
+  .pill.warn { background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--warn); }
+  .pill.bad { background: color-mix(in srgb, var(--bad) 22%, transparent); color: var(--bad); }
+  .video { position: relative; aspect-ratio: 4 / 3; background: #000; }
+  .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .controls { padding: 10px 12px; display: grid; gap: 8px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  button { flex: 1; min-width: 38px; padding: 6px 0; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button small { display: block; font-weight: 400; font-size: 10px; color: var(--muted); }
+  button.on small { color: #dbe9ff; }
+  .meta { display: flex; gap: 14px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+  .meta code { color: var(--text); user-select: all; }
+  .empty { color: var(--muted); padding: 40px 20px; }
+</style>
+</head>
+<body>
+<header><h1>wifi-vrx</h1><span id="summary"></span></header>
+<main id="grid"><div class="empty">Looking for receivers…</div></main>
+<script>
+const grid = document.getElementById('grid');
+const cards = new Map();
+let bands = [];
+const pending = new Map();
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+async function tune(id, channel) {
+  pending.set(id, channel);
+  const res = await fetch(`/api/receivers/${id}/channel`, { method: 'PUT', body: JSON.stringify({ channel }) });
+  if (!res.ok) alert((await res.json()).error);
+  pending.delete(id);
+  refresh();
+}
+
+function card(rx) {
+  const c = { root: el('section', 'rx'), band: null };
+  const top = el('div', 'top');
+  c.ch = el('span', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill');
+  top.append(el('span', 'id', rx.id), c.ch, c.mhz, c.pill);
+  const video = el('div', 'video');
+  c.frame = el('iframe');
+  c.frame.allow = 'autoplay';
+  c.src = rx.webrtc + '?controls=false&muted=true&autoplay=true&playsinline=true';
+  c.frame.src = c.src;
+  video.append(c.frame);
+  const controls = el('div', 'controls');
+  c.bandRow = el('div', 'row'); c.chanRow = el('div', 'row');
+  c.bandButtons = bands.map(b => {
+    const btn = el('button', '', b.name);
+    btn.onclick = () => { c.band = b.name; draw(c, c.last); };
+    c.bandRow.append(btn);
+    return btn;
+  });
+  c.chanButtons = [...Array(8)].map((_, i) => {
+    const btn = el('button');
+    btn.onclick = () => tune(rx.id, (c.band || c.last.channel[0]) + (i + 1));
+    c.chanRow.append(btn);
+    return btn;
+  });
+  c.meta = el('div', 'meta');
+  controls.append(c.bandRow, c.chanRow, c.meta);
+  c.root.append(top, video, controls);
+  return c;
+}
+
+function status(rx) {
+  if (rx.state === 'restarting') return ['restarting', 'warn', rx.error || ''];
+  if (rx.state !== 'running') return [rx.state, 'bad', rx.error || ''];
+  if (!rx.live) return ['starting', 'warn', ''];
+  return rx.live.locked ? ['locked', 'ok', ''] : ['no signal', 'bad', ''];
+}
+
+function draw(c, rx) {
+  // The WebRTC player freezes on the last frame when its stream is republished, so reconnect it.
+  if (rx.state === 'running' && c.since && c.since !== rx.since) setTimeout(() => { c.frame.src = c.src; }, 1500);
+  if (rx.state === 'running') c.since = rx.since;
+  c.last = rx;
+  const ch = pending.get(rx.id) || rx.channel;
+  const band = c.band || ch[0];
+  c.ch.textContent = ch;
+  c.mhz.textContent = `${rx.mhz} MHz`;
+  const [label, cls, why] = status(rx);
+  c.pill.textContent = label;
+  c.pill.className = 'pill ' + cls;
+  c.pill.title = why;
+  c.bandButtons.forEach((b, i) => b.classList.toggle('on', bands[i].name === band));
+  const mhz = (bands.find(b => b.name === band) || bands[0]).mhz;
+  c.chanButtons.forEach((b, i) => {
+    b.innerHTML = `${band}${i + 1}<small>${mhz[i]}</small>`;
+    b.classList.toggle('on', ch === band + (i + 1));
+  });
+  const facts = [];
+  if (rx.live && rx.live.noise !== undefined) facts.push(`noise ${Number(rx.live.noise).toFixed(1)}`);
+  if (rx.iq && rx.iq.gain !== undefined) facts.push(`gain ${rx.iq.gain} dB`);
+  if (rx.iq && rx.iq.level !== undefined) facts.push(`level ${Math.round(rx.iq.level)}`);
+  if (rx.bus) facts.push(`USB ${rx.bus}-${rx.port}`);
+  if (rx.fake) facts.push('fake');
+  c.meta.innerHTML = '';
+  c.meta.append(...facts.map(f => el('span', '', f)));
+  const rtsp = el('span', '', 'RTSP ');
+  rtsp.append(el('code', '', rx.rtsp));
+  c.meta.append(rtsp);
+  if (why) c.meta.append(el('span', '', why));
+}
+
+async function refresh() {
+  let list;
+  try {
+    list = await (await fetch('/api/receivers')).json();
+  } catch {
+    document.getElementById('summary').textContent = 'server unreachable';
+    return;
+  }
+  document.getElementById('summary').textContent = `${list.length} receiver${list.length === 1 ? '' : 's'}`;
+  if (list.length && !cards.size) grid.innerHTML = '';
+  for (const rx of list) {
+    let c = cards.get(rx.id);
+    if (!c) {
+      c = card(rx);
+      cards.set(rx.id, c);
+      grid.append(c.root);
+    }
+    draw(c, rx);
+  }
+}
+
+(async () => {
+  bands = await (await fetch('/api/channels')).json();
+  refresh();
+  setInterval(refresh, 1000);
+})();
+</script>
+</body>
+</html>
