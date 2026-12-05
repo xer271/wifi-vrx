@@ -66,6 +66,8 @@ static_assert(sizeof(Header) == 40);
 std::vector<Slot> ring(kRing);
 std::atomic<uint64_t> head{0}, tail{0}, drops{0};
 std::atomic<bool> drop_pending{false}, quit{false};
+// SIGINT or SIGTERM: stop and close the adapter cleanly rather than leave it streaming.
+volatile std::sig_atomic_t stop_req = 0;
 std::mutex mu;
 std::condition_variable cv;
 
@@ -254,7 +256,10 @@ bool pick(int &bus, std::string &port) {
 
 int main(int argc, char **argv) {
   std::signal(SIGPIPE, SIG_IGN);
+  std::signal(SIGINT, [](int) { stop_req = 1; });
+  std::signal(SIGTERM, [](int) { stop_req = 1; });
   RxSettings set;
+  bool usb3_only = false;
   set.rate_sel = 2;
   set.gain_db = 20;
   int bus = -1;
@@ -273,6 +278,7 @@ int main(int argc, char **argv) {
     else if (k == "--bus") bus = std::atoi(v), i++;
     else if (k == "--port") port = v, i++;
     else if (k == "--seconds") seconds = std::strtod(v, nullptr), i++;
+    else if (k == "--usb3") usb3_only = true;
     else if (k == "--list") {
       for (const auto &a : adapters())
         std::printf("bus %d port %s usb %d\n", a.bus, a.port.c_str(), a.superspeed ? 3 : 2);
@@ -280,9 +286,20 @@ int main(int argc, char **argv) {
     }
     else {
       std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] "
-                           "[--seconds S] | --list\n");
+                           "[--seconds S] | --usb3 [--bus N --port P] | --list\n");
       return 2;
     }
+  }
+  if (usb3_only) {
+    // Switch one adapter and exit, so a supervisor can address each adapter by its USB 3 bus and port.
+    for (const auto &a : adapters())
+      if ((bus < 0 || a.bus == bus) && (port.empty() || a.port == port)) {
+        std::string why;
+        const Usb3Switch r = a.superspeed ? Usb3Switch::NotNeeded : switch_usb3(a.bus, a.port, why);
+        std::printf("%s\n", usb3_switch_name(r));
+        return r == Usb3Switch::Failed ? 1 : 0;
+      }
+    return 3;
   }
   if (isatty(1)) {
     std::fprintf(stderr, "wvrx-iq writes binary IQ; pipe it into wvrx-live\n");
@@ -327,7 +344,7 @@ int main(int argc, char **argv) {
   size_t power_n = 0;
   for (;;) {
     const auto now = std::chrono::steady_clock::now();
-    if (seconds > 0 && std::chrono::duration<double>(now - t0).count() >= seconds)
+    if (stop_req || (seconds > 0 && std::chrono::duration<double>(now - t0).count() >= seconds))
       break;
     if (now >= next_status) {
       const RxStatus st = rx.status();
