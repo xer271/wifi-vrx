@@ -35,8 +35,10 @@ builds the Rust tools into `target/release` and `wvrx-iq` into `target/iqsrc`. T
 Watch an analog channel live, here Raceband R4:
 
 ```bash
-rake 'live[5769]'
+rake 'live[R4]'
 ```
+
+Channels are named by band and number as in Betaflight's VTX tables (A, B, E, F, R and L, 1 to 8); a frequency in MHz also works.
 
 `ARGS` passes options to `wvrx-iq`, for example `ARGS='--rate 40'` or `ARGS='--gain 12'`. `rake -T` lists the other tasks. [docs/topics/analog.md](docs/topics/analog.md) covers the processing chain, the control commands and the status output.
 

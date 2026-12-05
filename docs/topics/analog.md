@@ -5,10 +5,10 @@ Current truth for live analog on a Wi-Fi adapter. History is in the [ledger](../
 ## Running it
 
 ```sh
-rake 'live[5769]'
+rake 'live[R4]'
 ```
 
-That runs `wvrx-iq --freq 5769 | wvrx-live | ffplay`. `ARGS='--gain 12'` goes to wvrx-iq. `WVRX_TNR=0` turns off noise reduction. `rake 'replay[capture]'` plays a recording through the same path.
+That runs `wvrx-iq --freq R4 | wvrx-live | ffplay`. `ARGS='--gain 12'` goes to wvrx-iq. `WVRX_TNR=0` turns off noise reduction. `rake 'replay[capture]'` plays a recording through the same path.
 
 ## Chain
 
@@ -32,7 +32,7 @@ flowchart LR
 
 ## Control and status
 
-- wvrx-iq stdin, one per line: `freq MHZ` (the carrier), `gain DB`, `auto`, `agc`, `rate 20|40`. stderr, each second: state, banks, drops, restarts, centre_hz, fs, gain, level.
+- wvrx-iq stdin, one per line: `freq CHANNEL|MHZ` (the carrier, a channel such as R4 or a frequency), `gain DB`, `auto`, `agc`, `rate 20|40`. stderr, each second: state, banks, drops, restarts, centre_hz, fs, gain, level.
 - wvrx-live stderr, each second: locked, std, fields, clicks, noise, acquisitions, losses, drops, cpu.
 
 ## Costs

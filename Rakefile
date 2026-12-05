@@ -36,9 +36,9 @@ task iq: IQ
 
 FFPLAY = %w[ffplay -loglevel warning -f rawvideo -pixel_format yuv422p -video_size 720x480 -framerate 59.94 -i -].freeze
 
-desc "Watch analog live: rake live[5800] (MHz; ARGS='--gain 40' etc. go to wvrx-iq)"
-task :live, [:mhz] => %i[build iq] do |_, a|
-  sh "#{IQ} --freq #{a.fetch(:mhz, 5800)} #{ENV['ARGS']} | target/release/wvrx-live | #{FFPLAY.join(' ')}"
+desc "Watch analog live: rake live[R4] (a channel, or MHz; ARGS='--gain 40' etc. go to wvrx-iq)"
+task :live, [:channel] => %i[build iq] do |_, a|
+  sh "#{IQ} --freq #{a.fetch(:channel, "R1")} #{ENV['ARGS']} | target/release/wvrx-live | #{FFPLAY.join(' ')}"
 end
 
 desc "Watch a capture as if live: rake replay[path/to/capture.bin]"

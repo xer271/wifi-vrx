@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
 //
-//   wvrx-iq --freq 5800 [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S]
+//   wvrx-iq --freq R4|5800 [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S]
 //   wvrx-iq --list
 //
 // stdout: frames of a 40-byte header (AVIQ, u16 version 1, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <cctype>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -81,10 +82,33 @@ bool write_all(const void *p, size_t n) {
 }
 
 double mhz_or_hz(const char *v) {
-  if (std::fabs(std::strtod(v, nullptr)) < 1e5)
-    return std::strtod(v, nullptr) * 1e6;
   const double f = std::strtod(v, nullptr);
-  return f < 1e5 ? f * 1e6 : f;
+  return std::fabs(f) < 1e5 ? f * 1e6 : f;
+}
+
+// The 5.8 GHz video bands, as Betaflight's VTX tables name them.
+struct Band {
+  char name;
+  int mhz[8];
+};
+constexpr Band kBands[] = {
+    {'A', {5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725}},
+    {'B', {5733, 5752, 5771, 5790, 5809, 5828, 5847, 5866}},
+    {'E', {5705, 5685, 5665, 5645, 5885, 5905, 5925, 5945}},
+    {'F', {5740, 5760, 5780, 5800, 5820, 5840, 5860, 5880}},
+    {'R', {5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917}},
+    {'L', {5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621}},
+};
+
+// A channel name such as R4, or a frequency in MHz or Hz; NAN if it is neither.
+double carrier_of(const char *v) {
+  if (std::isalpha(static_cast<unsigned char>(v[0])) && v[1] >= '1' && v[1] <= '8' && !v[2])
+    for (const auto &b : kBands)
+      if (b.name == std::toupper(static_cast<unsigned char>(v[0])))
+        return b.mhz[v[1] - '1'] * 1e6;
+  char *end = nullptr;
+  std::strtod(v, &end);
+  return end != v && !*end ? mhz_or_hz(v) : NAN;
 }
 
 // Host-side gain control, unless a gain or the chip's AGC was asked for: the chip's AGC hunts on FM video, and
@@ -112,14 +136,14 @@ void control(Receiver &rx) {
   char line[256];
   while (!quit && std::fgets(line, sizeof line, stdin)) {
     RxSettings s = rx.settings();
-    char cmd[32] = {};
-    double v = 0;
-    const int n = std::sscanf(line, "%31s %lf", cmd, &v);
+    char cmd[32] = {}, arg[32] = {};
+    const int n = std::sscanf(line, "%31s %31s", cmd, arg);
     if (n < 1)
       continue;
     const std::string c = cmd;
-    if (c == "freq" && n == 2)
-      carrier = v < 1e5 ? v * 1e6 : v;
+    const double v = std::strtod(arg, nullptr);
+    if (c == "freq" && n == 2 && !std::isnan(carrier_of(arg)))
+      carrier = carrier_of(arg);
     else if (c == "gain" && n == 2)
       s.gain_db = v, s.agc = false, level_auto = false;
     else if (c == "agc")
@@ -240,7 +264,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
     const char *v = i + 1 < argc ? argv[i + 1] : "";
-    if (k == "--freq") carrier = mhz_or_hz(v), i++;
+    if (k == "--freq" && !std::isnan(carrier_of(v))) carrier = carrier_of(v), i++;
     else if (k == "--offset") offset_req = mhz_or_hz(v), i++;
     else if (k == "--rate") set.rate_sel = rate_sel_of(std::strtod(v, nullptr)), i++;
     else if (k == "--gain") set.gain_db = std::strtod(v, nullptr), level_auto = false, i++;
@@ -255,7 +279,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     else {
-      std::fprintf(stderr, "usage: wvrx-iq --freq MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] "
+      std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] "
                            "[--seconds S] | --list\n");
       return 2;
     }
