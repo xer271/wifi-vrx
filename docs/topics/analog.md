@@ -23,7 +23,7 @@ flowchart LR
 ```
 
 - AVIQ frames: a 40-byte header (`AVIQ`, version, flags with bit 0 for a dropped bank, generation, samples, seq, fs, shift_hz) and int16 I/Q.
-- Tuning: the receiver notches its own centre frequency, and FM video crossing it bands at that brightness. wvrx-iq runs 40 MS/s with the centre 10 MHz above the carrier (`--offset MHZ`). At `--rate 20` the adapter tunes on a 5 MHz grid, so the centre goes on the first grid point at least 4 MHz above the carrier (4 to 6 MHz measured clean; 7 and 8, for R1, R3, R6 and R8, untested) and writes the carrier's shift in each frame for wvrx-live's NCO.
+- Tuning: the receiver notches its own centre frequency, and FM video crossing it bands at that brightness. wvrx-iq runs 40 MS/s with the centre 10 MHz above the carrier (`--offset MHZ`). At `--rate 20` the adapter tunes on a 5 MHz grid, so the centre goes on the first grid point at least 4 MHz above the carrier (4 to 7 MHz measured clean; 8, for R3 and R8, untested) and writes the carrier's shift in each frame for wvrx-live's NCO.
 - Gain: wvrx-iq keeps the rms I/Q magnitude between 450 and 900, because the front end compresses past about 1100 and that shows as colour noise. The chip's AGC hunts on FM video. `--gain` or `--agc` turns host control off.
 - Demod: NCO to the carrier, halfband to 20 MS/s, DC removal, polynomial atan2 discriminator, 4.6 MHz low-pass.
 - Video: sync polarity and standard from pulse spacing, a line clock on hsync falling edges, vsync parity from broad pulses, back-porch clamp, Catmull-Rom sampling at 720 pixels.

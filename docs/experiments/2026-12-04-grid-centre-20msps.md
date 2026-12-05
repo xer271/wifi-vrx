@@ -28,12 +28,25 @@ At 20 MS/s (half the USB load of 40 MS/s) the adapter tunes only on a 5 MHz grid
 
 The sync tip at D = +6 sits 11 MHz below the centre, just past the ±10 MHz filter, and still locks with no clicks.
 
+### R1 (5658 MHz), 2026-12-05
+
+Same method, VTX moved to R1; gain 12 to 14 dB, level 560 to 800. Clicks and noise per second, after the first.
+
+![R1 tape roll at each offset](img/2026-12-05-grid20-r1.jpg)
+
+| D (MHz) | clicks | noise (levels) | picture |
+|---|---|---|---|
+| +2 | 72, then 1 | 0.2 | rings on the white tape |
+| -3 | 4, then 0 | 1.4, 1.3 | tape clean; grainier (notch in the gap above the sync tip, where noise is measured) |
+| +7 | 0, 0 | 0.3 | clean; sync tip 12 MHz below the centre still locks |
+| -8 | 7, then 0 | 0.2 | clean |
+
 ## Verdict
 
 Adopted for `--rate 20`: wvrx-iq now picks the first grid point at least 4 MHz above the carrier (D from 4 to 8.99 MHz). 40 MS/s with D = +10 stays the default until the larger offsets are tested.
 
-By Raceband channel that gives D = 7 (R1, R6), 5 (R2, R7), 8 (R3, R8), 6 (R4) and 4 (R5). Only 4 to 6 are measured; at 7 and 8 the sync tip falls 12 to 13 MHz below the centre.
+By Raceband channel that gives D = 7 (R1, R6), 5 (R2, R7), 8 (R3, R8), 6 (R4) and 4 (R5). 4 to 7 are measured (7 on R1 below); at 8 the sync tip falls 13 MHz below the centre.
 
 ## Next
 
-Put the VTX on R3 (D = 8, or the alternatives -2 and +3) and R1 (D = 7) to see where the sync tip edge breaks lock. If 8 fails, those channels need 40 MS/s.
+Put the VTX on R3 (D = 8, or the alternatives -2 and +3) to see where the sync tip edge breaks lock. If 8 fails, those channels need 40 MS/s.
