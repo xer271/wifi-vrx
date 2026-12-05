@@ -43,12 +43,14 @@ impl Post {
 
     pub fn frame(&mut self, mut f: Field) -> Frame {
         let p = f.parity as usize & 1;
+        // The threshold follows the noise: high enough that a weak signal's grain isn't taken for motion, and low
+        // on a clean one, where anything more blends real motion into trails.
+        let t = (3.0 * f.noise).round().clamp(0.0, 64.0) as i32;
         if self.tnr
+            && t >= 2
             && let Some(old) = &self.last[p]
             && old.y.len() == f.y.len()
         {
-            // The threshold follows the noise, so a weak signal's grain isn't taken for motion.
-            let t = 2 * (f.noise.round() as i32).clamp(4, 32);
             tnr(&mut f.y, &old.y, t);
             tnr(&mut f.cb, &old.cb, t);
             tnr(&mut f.cr, &old.cr, t);
