@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -140,6 +141,40 @@ std::vector<Adapter> adapters() {
   return out;
 }
 
+// libusb_exit deadlocks on macOS when the device detaches during it, which the switch makes it do; so the request
+// runs in a child that is killed once it has answered.
+Usb3Switch switch_usb3(int bus, const std::string &port, std::string &why) {
+  int fd[2];
+  if (pipe(fd) != 0)
+    return Usb3Switch::Failed;
+  const pid_t pid = fork();
+  if (pid == 0) {
+    close(fd[0]);
+    std::string w;
+    const Usb3Switch r = request_usb3(kPid8812bu, bus, port, &w);
+    const std::string msg = std::to_string(static_cast<int>(r)) + " " + w;
+    (void)!write(fd[1], msg.data(), msg.size());
+    close(fd[1]);
+    _exit(0);
+  }
+  close(fd[1]);
+  // A pipe write is atomic below PIPE_BUF, so the whole answer arrives in one read.
+  char buf[512];
+  const ssize_t n = pid > 0 ? read(fd[0], buf, sizeof buf - 1) : -1;
+  close(fd[0]);
+  if (pid > 0) {
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+  }
+  if (n <= 0)
+    return Usb3Switch::Failed;
+  buf[n] = 0;
+  char *rest = nullptr;
+  const long r = std::strtol(buf, &rest, 10);
+  why = *rest ? rest + 1 : "";
+  return static_cast<Usb3Switch>(r);
+}
+
 // The adapter to use, switched to USB 3 first: a cold-plugged one enumerates at USB 2, too slow for 20 MS/s.
 bool pick(int &bus, std::string &port) {
   auto match = [&](const Adapter &a) { return (bus < 0 || a.bus == bus) && (port.empty() || a.port == port); };
@@ -153,7 +188,7 @@ bool pick(int &bus, std::string &port) {
     if (it->superspeed)
       return true;
     std::string why;
-    const Usb3Switch r = request_usb3(kPid8812bu, bus, port, &why);
+    const Usb3Switch r = switch_usb3(bus, port, why);
     std::fprintf(stderr, "{\"ev\":\"usb3\",\"bus\":%d,\"port\":\"%s\",\"result\":\"%s\",\"detail\":\"%s\"}\n", bus,
                  port.c_str(), usb3_switch_name(r), why.c_str());
     if (r != Usb3Switch::Requested)
