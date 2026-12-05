@@ -117,18 +117,23 @@ fn main() {
             }
         }
         if Instant::now() >= next_status {
-            let s = &dec.stats;
-            eprintln!(
-                "{{\"locked\":{},\"std\":\"{}\",\"fields\":{fields_s},\"acquisitions\":{},\"losses\":{},\"drops\":{drops},\"cpu\":{:.3}}}",
-                dec.locked(),
-                std.name,
-                s.acquisitions,
-                s.losses,
-                cpu.as_secs_f64()
-            );
+            status(&dec, std, fields_s, drops, cpu);
             fields_s = 0;
             cpu = std::time::Duration::ZERO;
             next_status += std::time::Duration::from_secs(1);
         }
     }
+    status(&dec, std, fields_s, drops, cpu);
+}
+
+fn status(dec: &video::Decoder, std: &Standard, fields_s: u32, drops: u64, cpu: std::time::Duration) {
+    let s = &dec.stats;
+    eprintln!(
+        "{{\"locked\":{},\"std\":\"{}\",\"fields\":{fields_s},\"acquisitions\":{},\"losses\":{},\"drops\":{drops},\"cpu\":{:.3}}}",
+        dec.locked(),
+        std.name,
+        s.acquisitions,
+        s.losses,
+        cpu.as_secs_f64()
+    );
 }
