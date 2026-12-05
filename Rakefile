@@ -5,27 +5,40 @@ task "-T" do
   sh "rake", "-T"
 end
 
-desc "Build the Rust decoder (release)"
-task :build do
+# cargo and ninja track their own dependencies, but each run still costs a second or two of checking; these file
+# tasks skip them when no input changed.
+RUST_STAMP = "target/release/.built"
+RUST_SRC = FileList["Cargo.toml", "Cargo.lock", "decoder/Cargo.toml", "decoder/src/**/*.rs"]
+file RUST_STAMP => RUST_SRC do
   sh "cargo", "build", "--release"
+  touch RUST_STAMP, verbose: false
 end
+
+desc "Build the Rust decoder (release)"
+task build: RUST_STAMP
 
 desc "Run the Rust tests"
 task :test do
   sh "cargo", "test", "--release"
 end
 
-desc "Build wvrx-iq, the adapter's IQ source (wifi-sdr, GPL-2.0), into target/iqsrc"
-task :iq do
+IQ = "target/iqsrc/wvrx-iq"
+IQ_NINJA = "target/iqsrc/build.ninja"
+file IQ_NINJA => FileList["iqsrc/CMakeLists.txt", "patches/wifi-sdr-macos.patch"] do
   sh "cmake", "-S", "iqsrc", "-B", "target/iqsrc", "-G", "Ninja"
+end
+file IQ => [IQ_NINJA, *FileList["iqsrc/*.cpp", "iqsrc/*.h"]] do
   sh "ninja", "-C", "target/iqsrc", "wvrx-iq"
 end
+
+desc "Build wvrx-iq, the adapter's IQ source (wifi-sdr, GPL-2.0), into target/iqsrc"
+task iq: IQ
 
 FFPLAY = %w[ffplay -loglevel warning -f rawvideo -pixel_format yuv422p -video_size 720x480 -framerate 59.94 -i -].freeze
 
 desc "Watch analog live: rake live[5800] (MHz; ARGS='--gain 40' etc. go to wvrx-iq)"
 task :live, [:mhz] => %i[build iq] do |_, a|
-  sh "target/iqsrc/wvrx-iq --freq #{a.fetch(:mhz, 5800)} #{ENV['ARGS']} | target/release/wvrx-live | #{FFPLAY.join(' ')}"
+  sh "#{IQ} --freq #{a.fetch(:mhz, 5800)} #{ENV['ARGS']} | target/release/wvrx-live | #{FFPLAY.join(' ')}"
 end
 
 desc "Watch a capture as if live: rake replay[path/to/capture.bin]"
