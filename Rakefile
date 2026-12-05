@@ -34,6 +34,17 @@ end
 desc "Build wvrx-iq, the adapter's IQ source (wifi-sdr, GPL-2.0), into target/iqsrc"
 task iq: IQ
 
+SERVER = "target/wvrx-server"
+file SERVER => FileList["server/go.mod", "server/*.go", "server/web/*"] do
+  sh "go", "build", "-C", "server", "-o", File.expand_path(SERVER, __dir__), "."
+end
+
+desc "Run the control server: web page on :8080, RTSP on :8554/rxN; FAKE=2 for test patterns instead of adapters, ARGS for more flags"
+task server: [SERVER, :build, :iq] do
+  fake = ENV["FAKE"] ? "-fake #{ENV['FAKE']}" : ""
+  sh "#{SERVER} #{fake} #{ENV['ARGS']}"
+end
+
 FFPLAY = %w[ffplay -loglevel warning -f rawvideo -pixel_format yuv422p -video_size 720x480 -framerate 59.94 -i -].freeze
 
 desc "Watch analog live: rake live[R4] (a channel, or MHz; ARGS='--gain 40' etc. go to wvrx-iq)"
