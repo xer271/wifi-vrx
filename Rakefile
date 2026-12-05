@@ -17,9 +17,10 @@ end
 desc "Build the Rust decoder (release)"
 task build: RUST_STAMP
 
-desc "Run the Rust tests"
+desc "Run the Rust and Go tests"
 task :test do
   sh "cargo", "test", "--release"
+  sh "go", "test", "-C", "server", "./..."
 end
 
 IQ = "target/iqsrc/wvrx-iq"
@@ -35,14 +36,15 @@ desc "Build wvrx-iq, the adapter's IQ source (wifi-sdr, GPL-2.0), into target/iq
 task iq: IQ
 
 SERVER = "target/wvrx-server"
-file SERVER => FileList["server/go.mod", "server/*.go", "server/web/*"] do
+file SERVER => FileList["server/go.mod", "server/go.sum", "server/*.go", "server/web/*"] do
   sh "go", "build", "-C", "server", "-o", File.expand_path(SERVER, __dir__), "."
 end
 
-desc "Run the control server: web page on :8090, RTSP on :8554/rxN, RTMP on :1935/rxN; FAKE=2 for test patterns instead of adapters, ARGS for more flags"
+desc "Run the control server: web page on :8090, RTSP on :8554/rxN, RTMP on :1935/rxN; FAKE=2 for test patterns instead of adapters, TRACKSIDE=http://localhost:8080 to follow FPV Trackside's races, ARGS for more flags"
 task server: [SERVER, :build, :iq] do
   fake = ENV["FAKE"] ? "-fake #{ENV['FAKE']}" : ""
-  sh "#{SERVER} #{fake} #{ENV['ARGS']}"
+  trackside = ENV["TRACKSIDE"] ? "-trackside #{ENV['TRACKSIDE']}" : ""
+  sh "#{SERVER} #{fake} #{trackside} #{ENV['ARGS']}"
 end
 
 FFPLAY = %w[ffplay -loglevel warning -f rawvideo -pixel_format yuv422p -video_size 720x480 -framerate 59.94 -i -].freeze

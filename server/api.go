@@ -58,6 +58,13 @@ func (s *server) routes() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, s.view(r, rx))
 	})
+	mux.HandleFunc("GET /api/trackside", func(w http.ResponseWriter, r *http.Request) {
+		if s.trackside == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not following FPV Trackside; start with -trackside URL"})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.trackside.snapshot())
+	})
 	return mux
 }
 

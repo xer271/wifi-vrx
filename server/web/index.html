@@ -38,7 +38,7 @@
 </style>
 </head>
 <body>
-<header><h1>wifi-vrx</h1><span id="summary"></span></header>
+<header><h1>wifi-vrx</h1><span id="summary"></span><span id="trackside"></span></header>
 <main id="grid"><div class="empty">Looking for receivers…</div></main>
 <script>
 const grid = document.getElementById('grid');
@@ -170,6 +170,7 @@ async function refresh() {
     return;
   }
   document.getElementById('summary').textContent = `${list.length} receiver${list.length === 1 ? '' : 's'}`;
+  tracksideStatus();
   if (list.length && !cards.size) grid.innerHTML = '';
   for (const rx of list) {
     let c = cards.get(rx.id);
@@ -180,6 +181,16 @@ async function refresh() {
     }
     draw(c, rx);
   }
+}
+
+async function tracksideStatus() {
+  const res = await fetch('/api/trackside');
+  const t = res.ok ? await res.json() : null;
+  let text = '';
+  if (t && t.error) text = `FPV Trackside: ${t.error}`;
+  else if (t && t.race) text = `FPV Trackside: ${t.race} (${(t.channels || []).join(' ')})`;
+  else if (t) text = 'FPV Trackside: no race selected';
+  document.getElementById('trackside').textContent = text;
 }
 
 (async () => {

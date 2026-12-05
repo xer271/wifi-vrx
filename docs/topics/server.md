@@ -19,6 +19,16 @@ The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers wit
 - RTMP: `rtmp://<mac>:1935/rx1`, ... for FPV Trackside, which reads no RTSP (its RTSP source is disabled in the code). Add a video source, choose "RTMP Server" and give this URL; a non-local host makes it pull rather than listen.
 - WebRTC player: `http://<mac>:8889/rx1/`, which the web page embeds.
 
+## FPV Trackside
+
+`-trackside http://localhost:8080` (or `rake server TRACKSIDE=http://localhost:8080`) follows FPV Trackside: once a second the server reads the selected race from FPV Trackside's REST API (`GET /api/v1/races/current`; switch the API on in Settings, Web, "Auto start HTTP Server") and tunes the receivers to its pilots' channels. Polling rather than FPV Trackside's push notifications means a missed update or a restart on either side corrects itself on the next poll.
+
+- A receiver already on one of the race's channels keeps it; the remaining channels go to the other receivers in order, so a race change retunes as few receivers as possible.
+- It retunes only when the race, its channels or the set of receivers changes, so a channel picked by hand stays until then.
+- A channel is matched by FPV Trackside's label when it agrees with the frequency, else by frequency. One outside our band table (DJI, for example) is skipped and logged.
+- With more channels than receivers, the extra channels go untuned and the log says so.
+- The web page header shows the race and its channels, or FPV Trackside's error.
+
 ## Pipeline
 
 Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_videotoolbox, baseline, no B-frames, 2 s GOP, 6 Mb/s) publishing to `rtsp://127.0.0.1:8554/rxN`. A retune is `freq CH` on wvrx-iq's stdin, with no restart. When any process exits, the others are stopped and the pipeline restarts after 1 s, doubling to 10 s; a run over 10 s resets the pause.
@@ -35,6 +45,7 @@ The USB 3 request runs in a fresh exec'd wvrx-iq, because macOS aborts a forked 
 - `GET /api/receivers`: every receiver, with channel, MHz, state (`starting`, `running`, `restarting`, `stopped`), the latest wvrx-iq and wvrx-live status objects, and its RTSP, RTMP and WebRTC URLs.
 - `GET /api/receivers/{id}`: one receiver.
 - `PUT /api/receivers/{id}/channel` with `{"channel":"R4"}`: retune. Channel names as in [analog.md](analog.md).
+- `GET /api/trackside`: the FPV Trackside being followed, the selected race, its channels and the last error; 404 without `-trackside`.
 
 ## mediamtx
 

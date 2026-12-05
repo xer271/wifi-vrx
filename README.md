@@ -63,7 +63,7 @@ Run the server on the attached adapters, then open http://localhost:8090:
 rake server
 ```
 
-Each adapter becomes a receiver (`rx1`, `rx2`, ...) with a live feed and band and channel buttons on the web page. OBS takes the feeds as RTSP at `rtsp://<mac>:8554/rx1` and so on, and FPV Trackside as RTMP at `rtmp://<mac>:1935/rx1`. `rake server FAKE=2` runs two test-pattern receivers without touching an adapter. [docs/topics/server.md](docs/topics/server.md) covers the flags and the API.
+Each adapter becomes a receiver (`rx1`, `rx2`, ...) with a live feed and band and channel buttons on the web page. OBS takes the feeds as RTSP at `rtsp://<mac>:8554/rx1` and so on, and FPV Trackside as RTMP at `rtmp://<mac>:1935/rx1`. `rake server TRACKSIDE=http://localhost:8080` tunes the receivers to the race selected in FPV Trackside. `rake server FAKE=2` runs two test-pattern receivers without touching an adapter. [docs/topics/server.md](docs/topics/server.md) covers the flags and the API.
 
 Channels are named by band and number as in Betaflight's VTX tables (A, B, E, F, R and L, 1 to 8); a frequency in MHz also works.
 

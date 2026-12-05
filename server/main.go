@@ -29,6 +29,7 @@ func main() {
 	rtmpPort := flag.Int("rtmp", 1935, "RTMP port (for FPV Trackside)")
 	webrtcPort := flag.Int("webrtc", 8889, "WebRTC (web player) port")
 	bitrate := flag.String("bitrate", "6M", "H.264 bitrate per receiver")
+	ts := flag.String("trackside", "", "FPV Trackside to follow, e.g. http://localhost:8080: receivers tune to the selected race's channels")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -47,6 +48,10 @@ func main() {
 	}
 	s := &server{cfg: cfg, defaults: defaults, rtspPort: *rtspPort, rtmpPort: *rtmpPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
 	var wg sync.WaitGroup
+	if *ts != "" {
+		s.trackside = newTrackside(*ts)
+		wg.Go(func() { s.trackside.follow(ctx, s, time.Second) })
+	}
 	if *fake > 0 {
 		for range *fake {
 			s.add(ctx, &wg, 0, "", true)
@@ -75,6 +80,7 @@ type server struct {
 	cfg                            config
 	defaults                       []string
 	rtspPort, rtmpPort, webrtcPort int
+	trackside                      *trackside
 
 	mu        sync.Mutex
 	receivers []*receiver
