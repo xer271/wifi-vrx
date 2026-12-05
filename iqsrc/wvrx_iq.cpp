@@ -208,7 +208,8 @@ int main(int argc, char **argv) {
   RxSettings set;
   set.freq = 5800e6;
   set.rate_sel = 2;
-  set.gain_db = 40;
+  // 40 overloads on a VTX across the desk; 20 and 30 both decode cleanly.
+  set.gain_db = 30;
   int bus = -1;
   std::string port;
   bool path_b = false;
