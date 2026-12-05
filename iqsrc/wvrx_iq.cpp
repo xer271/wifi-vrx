@@ -99,9 +99,11 @@ double offset_for(int rate_sel) {
   const double o = offset_req.load();
   if (!std::isnan(o)) return o;
   if (rate_sel <= 1) return 10e6;
-  // At 20 MS/s the first 5 MHz grid point at least 4 MHz above the carrier puts the notch above white.
+  // At 20 MS/s the adapter tunes on a 5 MHz grid: the notch goes 4 to 7 MHz above the carrier (above white), or
+  // failing that 7 MHz below (under the sync tip); 8 above loses the sync tip past the filter edge.
   const double c = carrier.load();
-  return std::ceil((c + 4e6) / 5e6) * 5e6 - c;
+  const double d = std::ceil((c + 4e6) / 5e6) * 5e6 - c;
+  return d > 7.5e6 ? d - 15e6 : d;
 }
 
 int rate_sel_of(double msps) { return msps > 30 ? 1 : 2; }

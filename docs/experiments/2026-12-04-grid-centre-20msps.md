@@ -41,12 +41,25 @@ Same method, VTX moved to R1; gain 12 to 14 dB, level 560 to 800. Clicks and noi
 | +7 | 0, 0 | 0.3 | clean; sync tip 12 MHz below the centre still locks |
 | -8 | 7, then 0 | 0.2 | clean |
 
+### R3 (5732 MHz), 2026-12-05
+
+Same method, VTX on R3. The AGC's first second (overloaded at 20 dB) inflates clicks, so each offset was also captured at a fixed 13 dB (level 600 to 750). Clicks per field over the whole capture, AGC run then fixed gain.
+
+![R3 tape roll at each offset](img/2026-12-05-grid20-r3.jpg)
+
+| D (MHz) | clicks per field | noise (levels) | picture |
+|---|---|---|---|
+| +3 | 1.34, 2.21 | 0.1 to 0.2 | rings on the white tape |
+| -2 | 1.27, 2.66 | 5.0 to 5.7 | notch at blanking: sync noise, grainy |
+| +8 | 4.07, 3.43 | 0.2, then 16 on a second run | fails: sync tip 13 MHz below the centre |
+| -7 | 0.47, 0.02 | 0.4 to 0.6 | clean |
+
 ## Verdict
 
-Adopted for `--rate 20`: wvrx-iq now picks the first grid point at least 4 MHz above the carrier (D from 4 to 8.99 MHz). 40 MS/s with D = +10 stays the default until the larger offsets are tested.
+Adopted for `--rate 20`: wvrx-iq picks the first grid point at least 4 MHz above the carrier, and when that is 8 MHz or more, the one 15 MHz lower instead (D = -7 for the channels where +8 would apply). 40 MS/s with D = +10 stays the default until the larger offsets are tested.
 
-By Raceband channel that gives D = 7 (R1, R6), 5 (R2, R7), 8 (R3, R8), 6 (R4) and 4 (R5). 4 to 7 are measured (7 on R1 below); at 8 the sync tip falls 13 MHz below the centre.
+By Raceband channel that gives D = 7 (R1, R6), 5 (R2, R7), -7 (R3, R8), 6 (R4) and 4 (R5). Measured clean: +6 (R4), +7 and -8 (R1), -7 (R3). +4 and +5 sit between measured-clean points.
 
 ## Next
 
-Put the VTX on R3 (D = 8, or the alternatives -2 and +3) to see where the sync tip edge breaks lock. If 8 fails, those channels need 40 MS/s.
+Decide whether 20 MS/s becomes the default (two adapters per USB hub become four). Check +4 (R5) when convenient.
