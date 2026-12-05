@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// mediamtx takes each receiver's H.264 over RTSP and serves it again: RTSP for OBS and other players, WebRTC for
-// the web page.
-func startMediaMTX(ctx context.Context, bin string, rtspPort, webrtcPort int) (*exec.Cmd, error) {
+// mediamtx takes each receiver's H.264 over RTSP and serves it again: RTSP for OBS and other players, RTMP for FPV
+// Trackside (which reads no RTSP), WebRTC for the web page.
+func startMediaMTX(ctx context.Context, bin string, rtspPort, rtmpPort, webrtcPort int) (*exec.Cmd, error) {
 	dir, err := os.MkdirTemp("", "wvrx-mediamtx")
 	if err != nil {
 		return nil, err
@@ -20,18 +20,19 @@ func startMediaMTX(ctx context.Context, bin string, rtspPort, webrtcPort int) (*
 	conf := filepath.Join(dir, "mediamtx.yml")
 	yml := fmt.Sprintf(`logLevel: warn
 api: no
-rtmp: no
 hls: no
 srt: no
 moq: no
 rtsp: yes
 rtspAddress: :%d
 rtspTransports: [tcp]
+rtmp: yes
+rtmpAddress: :%d
 webrtc: yes
 webrtcAddress: :%d
 paths:
   all_others:
-`, rtspPort, webrtcPort)
+`, rtspPort, rtmpPort, webrtcPort)
 	if err := os.WriteFile(conf, []byte(yml), 0o644); err != nil {
 		return nil, err
 	}

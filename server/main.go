@@ -18,7 +18,7 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", ":8080", "address for the web page and API")
+	addr := flag.String("addr", ":8090", "address for the web page and API")
 	fake := flag.Int("fake", 0, "run this many fake receivers (test pattern, made-up status) instead of adapters")
 	channels := flag.String("channels", "R1,R3,R6,R8", "channels for receivers in the order they appear")
 	iq := flag.String("iq", "target/iqsrc/wvrx-iq", "wvrx-iq binary")
@@ -26,6 +26,7 @@ func main() {
 	ffmpeg := flag.String("ffmpeg", "ffmpeg", "ffmpeg binary")
 	mtx := flag.String("mediamtx", "mediamtx", "mediamtx binary")
 	rtspPort := flag.Int("rtsp", 8554, "RTSP port")
+	rtmpPort := flag.Int("rtmp", 1935, "RTMP port (for FPV Trackside)")
 	webrtcPort := flag.Int("webrtc", 8889, "WebRTC (web player) port")
 	bitrate := flag.String("bitrate", "6M", "H.264 bitrate per receiver")
 	flag.Parse()
@@ -40,11 +41,11 @@ func main() {
 		}
 	}
 
-	m, err := startMediaMTX(ctx, *mtx, *rtspPort, *webrtcPort)
+	m, err := startMediaMTX(ctx, *mtx, *rtspPort, *rtmpPort, *webrtcPort)
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{cfg: cfg, defaults: defaults, rtspPort: *rtspPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
+	s := &server{cfg: cfg, defaults: defaults, rtspPort: *rtspPort, rtmpPort: *rtmpPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
 	var wg sync.WaitGroup
 	if *fake > 0 {
 		for range *fake {
@@ -61,7 +62,7 @@ func main() {
 		defer cancel()
 		srv.Shutdown(sctx)
 	}()
-	log.Printf("web page on http://localhost%s, RTSP on rtsp://localhost:%d/rxN", *addr, *rtspPort)
+	log.Printf("web page on http://localhost%s, RTSP on rtsp://localhost:%d/rxN, RTMP on rtmp://localhost:%d/rxN", *addr, *rtspPort, *rtmpPort)
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		log.Print(err)
 		stop()
@@ -71,9 +72,9 @@ func main() {
 }
 
 type server struct {
-	cfg                  config
-	defaults             []string
-	rtspPort, webrtcPort int
+	cfg                            config
+	defaults                       []string
+	rtspPort, rtmpPort, webrtcPort int
 
 	mu        sync.Mutex
 	receivers []*receiver

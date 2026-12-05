@@ -15,6 +15,7 @@ var web embed.FS
 type receiverView struct {
 	receiverJSON
 	RTSP   string `json:"rtsp"`
+	RTMP   string `json:"rtmp"`
 	WebRTC string `json:"webrtc"`
 }
 
@@ -69,6 +70,7 @@ func (s *server) view(r *http.Request, rx *receiver) receiverView {
 	return receiverView{
 		receiverJSON: rx.snapshot(),
 		RTSP:         fmt.Sprintf("rtsp://%s/%s", net.JoinHostPort(host, fmt.Sprint(s.rtspPort)), rx.ID),
+		RTMP:         fmt.Sprintf("rtmp://%s/%s", net.JoinHostPort(host, fmt.Sprint(s.rtmpPort)), rx.ID),
 		WebRTC:       fmt.Sprintf("http://%s/%s/", net.JoinHostPort(host, fmt.Sprint(s.webrtcPort)), rx.ID),
 	}
 }

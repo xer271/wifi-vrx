@@ -87,19 +87,22 @@ function card(rx) {
     return btn;
   });
   c.meta = el('div', 'meta');
-  const url = el('div', 'meta url');
-  const code = el('code', '', rx.rtsp);
+  controls.append(c.bandRow, c.chanRow, c.meta, address('RTSP', rx.rtsp), address('RTMP', rx.rtmp));
+  c.root.append(top, video, controls);
+  return c;
+}
+
+function address(label, text) {
+  const row = el('div', 'meta url');
   const copy = el('button', '', 'Copy');
-  copy.title = 'Copy the RTSP address';
+  copy.title = `Copy the ${label} address`;
   copy.onclick = async () => {
-    await copyText(rx.rtsp);
+    await copyText(text);
     copy.textContent = 'Copied';
     setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
   };
-  url.append(el('span', '', 'RTSP'), code, copy);
-  controls.append(c.bandRow, c.chanRow, c.meta, url);
-  c.root.append(top, video, controls);
-  return c;
+  row.append(el('span', '', label), el('code', '', text), copy);
+  return row;
 }
 
 function status(rx) {

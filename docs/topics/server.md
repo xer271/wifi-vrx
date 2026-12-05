@@ -1,6 +1,6 @@
 # Control server
 
-`wvrx-server` (Go, `server/`) runs one pipeline per adapter, publishes each picture as RTSP and WebRTC through [mediamtx](https://github.com/bluenviron/mediamtx), and serves a web page and JSON API to watch and retune them.
+`wvrx-server` (Go, `server/`) runs one pipeline per adapter, publishes each picture as RTSP, RTMP and WebRTC through [mediamtx](https://github.com/bluenviron/mediamtx), and serves a web page and JSON API to watch and retune them.
 
 ## Running
 
@@ -14,8 +14,9 @@ rake server FAKE=2
 
 The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers with made-up status and touches no adapter; use it for web UI work. `ARGS` passes flags, for example `ARGS='-channels R1,R3,R6,R8 -bitrate 8M'`; `target/wvrx-server -h` lists them.
 
-- Web page: http://localhost:8080, one card per receiver with its live feed, band and channel buttons, lock state, noise, gain and RTSP address.
-- RTSP: `rtsp://<mac>:8554/rx1`, `rx2`, ... for OBS (Media Source, untick "Local File") or FPV Trackside. TCP only.
+- Web page: http://localhost:8090 (FPV Trackside's own web server has 8080), one card per receiver with its live feed, band and channel buttons, lock state, noise, gain, and RTSP and RTMP addresses with copy buttons.
+- RTSP: `rtsp://<mac>:8554/rx1`, `rx2`, ... for OBS (Media Source, untick "Local File"). TCP only.
+- RTMP: `rtmp://<mac>:1935/rx1`, ... for FPV Trackside, which reads no RTSP (its RTSP source is disabled in the code). Add a video source, choose "RTMP Server" and give this URL; a non-local host makes it pull rather than listen.
 - WebRTC player: `http://<mac>:8889/rx1/`, which the web page embeds.
 
 ## Pipeline
@@ -31,13 +32,13 @@ The USB 3 request runs in a fresh exec'd wvrx-iq, because macOS aborts a forked 
 ## API
 
 - `GET /api/channels`: the bands and their eight frequencies in MHz.
-- `GET /api/receivers`: every receiver, with channel, MHz, state (`starting`, `running`, `restarting`, `stopped`), the latest wvrx-iq and wvrx-live status objects, and its RTSP and WebRTC URLs.
+- `GET /api/receivers`: every receiver, with channel, MHz, state (`starting`, `running`, `restarting`, `stopped`), the latest wvrx-iq and wvrx-live status objects, and its RTSP, RTMP and WebRTC URLs.
 - `GET /api/receivers/{id}`: one receiver.
 - `PUT /api/receivers/{id}/channel` with `{"channel":"R4"}`: retune. Channel names as in [analog.md](analog.md).
 
 ## mediamtx
 
-The server writes mediamtx's config to a temp directory and runs it there: RTSP over TCP and WebRTC only, with API, RTMP, HLS, SRT and MoQ off. MoQ is on by default in 1.22 and writes a key pair into its working directory.
+The server writes mediamtx's config to a temp directory and runs it there: RTSP over TCP, RTMP and WebRTC, with API, HLS, SRT and MoQ off. MoQ is on by default in 1.22 and writes a key pair into its working directory.
 
 The mediamtx WebRTC player freezes on its last frame when a stream is republished, so the web page reloads a card's player when its pipeline restarts.
 

@@ -6,7 +6,7 @@ Status: live analog NTSC works at 20 MS/s, on several adapters through the serve
 
 ## How it fits together
 
-`wvrx-server` finds the adapters and runs one pipeline of separate processes per adapter, joined by pipes. `wvrx-iq` owns the adapter and takes control commands (channel, gain) on stdin; `wvrx-live` decodes; ffmpeg encodes H.264 on the Mac's VideoToolbox and publishes to mediamtx, which serves RTSP and WebRTC.
+`wvrx-server` finds the adapters and runs one pipeline of separate processes per adapter, joined by pipes. `wvrx-iq` owns the adapter and takes control commands (channel, gain) on stdin; `wvrx-live` decodes; ffmpeg encodes H.264 on the Mac's VideoToolbox and publishes to mediamtx, which serves RTSP, RTMP and WebRTC.
 
 ```mermaid
 flowchart LR
@@ -23,9 +23,10 @@ flowchart LR
   SRV -- "freq R4 (stdin)" --> IQ
   IQ -. "status JSON (stderr)" .-> SRV
   LV -. "status JSON (stderr)" .-> SRV
-  MTX -- "RTSP :8554" --> OBS[OBS, FPV Trackside]
+  MTX -- "RTSP :8554" --> OBS[OBS]
+  MTX -- "RTMP :1935" --> FPVT[FPV Trackside]
   MTX -- "WebRTC :8889" --> WEB[web page]
-  SRV -- "HTTP :8080" --> WEB
+  SRV -- "HTTP :8090" --> WEB
 ```
 
 ## Hardware
@@ -56,13 +57,13 @@ builds the Rust tools into `target/release` and `wvrx-iq` into `target/iqsrc`. T
 
 ## Running
 
-Run the server on the attached adapters, then open http://localhost:8080:
+Run the server on the attached adapters, then open http://localhost:8090:
 
 ```bash
 rake server
 ```
 
-Each adapter becomes a receiver (`rx1`, `rx2`, ...) with a live feed and band and channel buttons on the web page. OBS and FPV Trackside take the feeds as RTSP at `rtsp://<mac>:8554/rx1` and so on. `rake server FAKE=2` runs two test-pattern receivers without touching an adapter. [docs/topics/server.md](docs/topics/server.md) covers the flags and the API.
+Each adapter becomes a receiver (`rx1`, `rx2`, ...) with a live feed and band and channel buttons on the web page. OBS takes the feeds as RTSP at `rtsp://<mac>:8554/rx1` and so on, and FPV Trackside as RTMP at `rtmp://<mac>:1935/rx1`. `rake server FAKE=2` runs two test-pattern receivers without touching an adapter. [docs/topics/server.md](docs/topics/server.md) covers the flags and the API.
 
 Channels are named by band and number as in Betaflight's VTX tables (A, B, E, F, R and L, 1 to 8); a frequency in MHz also works.
 

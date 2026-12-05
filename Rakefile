@@ -39,7 +39,7 @@ file SERVER => FileList["server/go.mod", "server/*.go", "server/web/*"] do
   sh "go", "build", "-C", "server", "-o", File.expand_path(SERVER, __dir__), "."
 end
 
-desc "Run the control server: web page on :8080, RTSP on :8554/rxN; FAKE=2 for test patterns instead of adapters, ARGS for more flags"
+desc "Run the control server: web page on :8090, RTSP on :8554/rxN, RTMP on :1935/rxN; FAKE=2 for test patterns instead of adapters, ARGS for more flags"
 task server: [SERVER, :build, :iq] do
   fake = ENV["FAKE"] ? "-fake #{ENV['FAKE']}" : ""
   sh "#{SERVER} #{fake} #{ENV['ARGS']}"
