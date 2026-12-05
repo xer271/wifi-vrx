@@ -100,6 +100,8 @@ struct Lock {
     std: &'static Standard,
     /// Stream index of the last edge where the standard was detected afresh.
     detected: f64,
+    /// False for the start-up flywheel, whose levels are guesses: until a detection measures them, no edge is trusted.
+    measured: bool,
     sign: f32,
     /// Stream index of the last line's leading edge, and the tracked line period.
     edge: f64,
@@ -128,6 +130,7 @@ impl Lock {
         Lock {
             std,
             detected: edge,
+            measured: true,
             sign,
             edge,
             period: std.line,
@@ -200,7 +203,7 @@ impl Decoder {
             buf: vec![],
             b0: 0,
             // Until a signal is found, a flywheel at NTSC timing with typical levels, so noise shows as snow.
-            lock: Lock { misses: LOST_AFTER + 1, ..Lock::new(&NTSC, 1.0, 0.0, -4.4, -2.15) },
+            lock: Lock { misses: LOST_AFTER + 1, measured: false, ..Lock::new(&NTSC, 1.0, 0.0, -4.4, -2.15) },
             stats: Stats::default(),
         }
     }
@@ -269,7 +272,7 @@ impl Decoder {
         let first = (self.b0 + (i - ACQ + first) as u64) as f64 - 1.0;
         let edge = first + ((l.edge - first) / std.line).round() * std.line;
         if std::ptr::eq(std, l.std) {
-            (l.sign, l.tip, l.blank, l.edge, l.misses) = (sign, tip, blank, edge, 0);
+            (l.sign, l.tip, l.blank, l.edge, l.misses, l.measured) = (sign, tip, blank, edge, 0, true);
         } else {
             *l = Lock::new(std, sign, edge, tip, blank);
         }
@@ -287,7 +290,8 @@ impl Decoder {
             let std = l.std;
             let pred = l.edge + l.period;
             let lo = (pred - self.b0 as f64) as usize - WIN;
-            if lo + WIN + l.period as usize + 2 * WIN + 4 > self.buf.len() {
+            // Room for the line even if a wide search moves its edge half a line on.
+            if lo + WIN + (1.5 * l.period) as usize + 2 * WIN + 4 > self.buf.len() {
                 return;
             }
             let v = &self.buf;
@@ -297,7 +301,7 @@ impl Decoder {
             // missing, it must stay low for an hsync's width, which noise rarely does.
             let strict = l.misses >= WIDE_AFTER;
             let mut found = None;
-            for i in lo + 1..lo + 2 * WIN {
+            for i in (lo + 1..lo + 2 * WIN).filter(|_| l.measured) {
                 if s * v[i - 1] >= mid
                     && s * v[i] < mid
                     && (i..i + 20).filter(|&k| s * v[k] < mid).count() >= 16
@@ -321,7 +325,7 @@ impl Decoder {
                 None => {
                     // A pulse elsewhere in the line moves the clock there, but it still counts as a miss until the
                     // next line finds its hsync where this one predicts.
-                    let wide = (l.misses >= WIDE_AFTER).then(|| hsync_near(v, s, mid, pred - self.b0 as f64, l.period));
+                    let wide = (l.measured && l.misses >= WIDE_AFTER).then(|| hsync_near(v, s, mid, pred - self.b0 as f64, l.period));
                     l.edge = wide.flatten().map_or(pred, |e| e + self.b0 as f64);
                     l.misses += 1;
                     if l.misses == LOST_AFTER + 1 {

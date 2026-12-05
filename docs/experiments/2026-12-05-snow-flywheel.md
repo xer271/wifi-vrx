@@ -29,6 +29,17 @@ After:
 - Recovery: as the signal fades back in, the picture appears about 130 ms before the clock settles, rolling and offset (like a TV finding sync), then locks.
 - Clean captures: same fields (177 in 3 s), clicks (0, 2, 0) and noise (0.3, 0.4, 0.3) as before.
 
+### On the R8 transmitter
+
+`wvrx-iq --freq R8 --seconds 7` with `freq L1` sent on stdin after 4 s and `freq R8` after 6 s (`scratchpad/live8b.aviq`), then `wvrx-live`.
+
+![R8, retuned to an empty L1 and back, every 12th frame](img/2026-12-05-retune-r8.jpg)
+
+- First try showed a dark, nearly black frame on the empty channel, not snow. With no signal the adapter's samples have rms 13 counts and a DC offset of 12 (mean 6.6 + 9.5j), so after the NCO the DC is a steady tone 7 MHz below the carrier, which the discriminator reads as below black. wvrx-live now subtracts a running mean of the raw samples before the NCO: grey snow (σ 46 Y levels) on L1. Clean captures are unchanged (R3 -7 noise went from 0.4 to 0.1).
+- The start-up flywheel's guessed levels (tip -4.4, blank -2.15 MHz) let it lock onto a real signal with the wrong mid-level: vsync fired on most lines, giving 1,053 short fields in 6 s. Now no edge is trusted until a detection has measured the levels; 347 frames in 6 s.
+- The wide search could move an edge past the samples available and panic; lines now wait for 1.5 periods of samples.
+- wvrx-live rebuilt the video decoder on each stream restart, so a retune started from black. It now keeps it: 406 frames in 7 s and none black across both retunes; the picture is back within 12 frames of returning to R8.
+
 ## Verdict
 
 Adopted.

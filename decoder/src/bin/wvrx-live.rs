@@ -57,6 +57,9 @@ fn main() {
     let (mut iq, mut raw, mut z, mut f, mut fields) = (vec![], vec![], vec![], vec![], vec![]);
     let (mut hb, mut dm, mut dec) = (Halfband::new(), Demod::new(), video::Decoder::new());
     let mut nco = Nco { hz: 0.0, fs: 20e6, rot: C32::new(1.0, 0.0) };
+    // The adapter's own DC offset, about 12 counts: without a signal it outweighs the noise, and after the NCO it is
+    // a steady tone the discriminator reads as a constant dark level instead of snow.
+    let mut dc = C32::new(0.0, 0.0);
     let mut generation = None;
     let mut std: &'static Standard = &NTSC;
     let mut post = Post::new();
@@ -77,10 +80,16 @@ fn main() {
         let t0 = Instant::now();
         if generation != Some(h.generation) {
             generation = Some(h.generation);
-            (hb, dm, dec) = (Halfband::new(), Demod::new(), video::Decoder::new());
+            // The video decoder carries on: its flywheel rides over the gap, so a retune shows snow, not black.
+            (hb, dm) = (Halfband::new(), Demod::new());
             nco = Nco { hz: h.shift_hz, fs: h.fs, rot: C32::new(1.0, 0.0) };
         }
         drops += h.dropped() as u64;
+        if !iq.is_empty() {
+            let mean = iq.iter().sum::<C32>() / iq.len() as f32;
+            dc += (mean - dc) * 0.05;
+            iq.iter_mut().for_each(|v| *v -= dc);
+        }
         nco.hz = h.shift_hz;
         nco.mix(&mut iq);
         let z: &[C32] = if h.fs > 30e6 {
