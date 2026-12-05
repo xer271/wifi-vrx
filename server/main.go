@@ -1,0 +1,183 @@
+// wvrx-server supervises one receiver pipeline per Wi-Fi adapter, serves their video over RTSP and WebRTC through
+// mediamtx, and offers a web page and JSON API for watching and retuning them.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+func main() {
+	addr := flag.String("addr", ":8080", "address for the web page and API")
+	fake := flag.Int("fake", 0, "run this many fake receivers (test pattern, made-up status) instead of adapters")
+	channels := flag.String("channels", "R1,R3,R6,R8", "channels for receivers in the order they appear")
+	iq := flag.String("iq", "target/iqsrc/wvrx-iq", "wvrx-iq binary")
+	live := flag.String("live", "target/release/wvrx-live", "wvrx-live binary")
+	ffmpeg := flag.String("ffmpeg", "ffmpeg", "ffmpeg binary")
+	mtx := flag.String("mediamtx", "mediamtx", "mediamtx binary")
+	rtspPort := flag.Int("rtsp", 8554, "RTSP port")
+	webrtcPort := flag.Int("webrtc", 8889, "WebRTC (web player) port")
+	bitrate := flag.String("bitrate", "6M", "H.264 bitrate per receiver")
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate}
+	defaults := strings.Split(*channels, ",")
+	for _, ch := range defaults {
+		if _, _, err := channelMHz(ch); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	m, err := startMediaMTX(ctx, *mtx, *rtspPort, *webrtcPort)
+	if err != nil {
+		log.Fatal(err)
+	}
+	s := &server{cfg: cfg, defaults: defaults, rtspPort: *rtspPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
+	var wg sync.WaitGroup
+	if *fake > 0 {
+		for range *fake {
+			s.add(ctx, &wg, 0, "", true)
+		}
+	} else {
+		wg.Go(func() { s.discover(ctx, &wg) })
+	}
+
+	srv := &http.Server{Addr: *addr, Handler: s.routes()}
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Shutdown(sctx)
+	}()
+	log.Printf("web page on http://localhost%s, RTSP on rtsp://localhost:%d/rxN", *addr, *rtspPort)
+	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		log.Print(err)
+		stop()
+	}
+	wg.Wait()
+	m.Wait()
+}
+
+type server struct {
+	cfg                  config
+	defaults             []string
+	rtspPort, webrtcPort int
+
+	mu        sync.Mutex
+	receivers []*receiver
+	// Receivers by USB address, kept while unplugged so an adapter that comes back keeps its name and channel.
+	byAddr map[string]*receiver
+}
+
+func (s *server) add(ctx context.Context, wg *sync.WaitGroup, bus int, port string, fake bool) *receiver {
+	s.mu.Lock()
+	n := len(s.receivers)
+	ch := s.defaults[n%len(s.defaults)]
+	r := newReceiver(fmt.Sprintf("rx%d", n+1), bus, port, fake, ch)
+	s.receivers = append(s.receivers, r)
+	s.mu.Unlock()
+	wg.Go(func() { r.run(ctx, s.cfg) })
+	return r
+}
+
+func (s *server) list() []*receiver {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*receiver(nil), s.receivers...)
+}
+
+func (s *server) find(id string) *receiver {
+	for _, r := range s.list() {
+		if r.ID == id {
+			return r
+		}
+	}
+	return nil
+}
+
+type adapter struct {
+	bus        int
+	port       string
+	superspeed bool
+}
+
+func (s *server) scan() ([]adapter, error) {
+	out, err := exec.Command(s.cfg.IQ, "--list").Output()
+	if err != nil {
+		return nil, fmt.Errorf("%s --list: %v", s.cfg.IQ, err)
+	}
+	var as []adapter
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		var a adapter
+		var usb int
+		if _, err := fmt.Sscanf(line, "bus %d port %s usb %d", &a.bus, &a.port, &usb); err == nil {
+			a.superspeed = usb == 3
+			as = append(as, a)
+		}
+	}
+	return as, nil
+}
+
+// discover follows adapters coming and going. An adapter on USB 2 is switched to USB 3 first, where it reappears at
+// another address; receivers are keyed by their USB 3 address.
+func (s *server) discover(ctx context.Context, wg *sync.WaitGroup) {
+	tried := map[string]time.Time{}
+	for {
+		as, err := s.scan()
+		if err != nil {
+			log.Print(err)
+		}
+		present := map[string]bool{}
+		for _, a := range as {
+			key := fmt.Sprintf("%d-%s", a.bus, a.port)
+			if !a.superspeed {
+				if time.Since(tried[key]) > time.Minute {
+					tried[key] = time.Now()
+					out, err := exec.CommandContext(ctx, s.cfg.IQ, "--usb3", "--bus", fmt.Sprint(a.bus), "--port", a.port).CombinedOutput()
+					log.Printf("adapter %s on USB 2, switching to USB 3: %s %v", key, strings.TrimSpace(string(out)), err)
+				}
+				continue
+			}
+			present[key] = true
+			s.mu.Lock()
+			r := s.byAddr[key]
+			s.mu.Unlock()
+			switch {
+			case r == nil:
+				r = s.add(ctx, wg, a.bus, a.port, false)
+				s.mu.Lock()
+				s.byAddr[key] = r
+				s.mu.Unlock()
+				log.Printf("%s: adapter at bus %d port %s, channel %s", r.ID, a.bus, a.port, r.snapshot().Channel)
+			case r.snapshot().State == "stopped":
+				log.Printf("%s: adapter back", r.ID)
+				wg.Go(func() { r.run(ctx, s.cfg) })
+			}
+		}
+		s.mu.Lock()
+		for key, r := range s.byAddr {
+			if !present[key] && r.snapshot().State != "stopped" {
+				log.Printf("%s: adapter gone", r.ID)
+				r.halt()
+			}
+		}
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
