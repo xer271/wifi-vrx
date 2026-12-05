@@ -7,6 +7,7 @@ Where the current truth on each subject lives. Topics are rewritten when an expe
 | What has been tried, decided or ruled out | [ledger.md](ledger.md) |
 | Goal, hardware, USB and CPU budgets, architecture | [plan.md](plan.md) |
 | Live analog: running it, the processing chain, control and status | [topics/analog.md](topics/analog.md) |
+| Control server: web page, API, RTSP for OBS | [topics/server.md](topics/server.md) |
 | Digital video decoder in Rust | [topics/digital-decoder.md](topics/digital-decoder.md) |
 | Experiment write-ups | [experiments/](experiments/) ([template](experiments/TEMPLATE.md)) |
 

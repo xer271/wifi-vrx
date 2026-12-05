@@ -1,28 +1,31 @@
 # wifi-vrx
 
-An FPV video receiver for events, built from TP-Link Archer USB Wi-Fi adapters on a Mac. [wifi-sdr](https://github.com/snokvist/wifi-sdr) turns each RTL8812BU adapter into a raw I/Q source, and Rust decoders turn analog and digital video into pictures. A Go server to supervise, record and serve several receivers is planned.
+An FPV video receiver for events, built from TP-Link Archer USB Wi-Fi adapters on a Mac. [wifi-sdr](https://github.com/snokvist/wifi-sdr) turns each RTL8812BU adapter into a raw I/Q source, and Rust decoders turn analog and digital video into pictures. A Go server runs one receiver per adapter and serves them as a web page and as RTSP for OBS.
 
-Status: live analog NTSC works on one adapter at 20 MS/s. The digital video decoder works on recorded captures and has not yet run live.
+Status: live analog NTSC works at 20 MS/s, on several adapters through the server. The digital video decoder works on recorded captures and has not yet run live.
 
 ## How it fits together
 
-Each adapter gets its own pipeline of separate processes joined by pipes. `wvrx-iq` owns the adapter and takes control commands (channel, gain) on stdin; `wvrx-live` decodes; the picture leaves as raw frames.
+`wvrx-server` finds the adapters and runs one pipeline of separate processes per adapter, joined by pipes. `wvrx-iq` owns the adapter and takes control commands (channel, gain) on stdin; `wvrx-live` decodes; ffmpeg encodes H.264 on the Mac's VideoToolbox and publishes to mediamtx, which serves RTSP and WebRTC.
 
 ```mermaid
 flowchart LR
-  subgraph USB
-    A1[Wi-Fi adapter]
-  end
+  A1[Wi-Fi adapter] -- "bulk USB<br/>160 MB/s" --> IQ
   subgraph rx[one pipeline per adapter]
     IQ["wvrx-iq<br/>(GPL-2.0, wifi-sdr)<br/>tune, gain, I/Q out"]
     LV["wvrx-live<br/>FM demod, sync,<br/>colour, TNR, deinterlace"]
+    FF["ffmpeg<br/>H.264 (VideoToolbox)"]
     IQ -- "AVIQ frames<br/>(int16 I/Q, 20 MS/s)" --> LV
+    LV -- "720x480 yuv422p<br/>59.94 fps" --> FF
   end
-  A1 -- "bulk USB<br/>160 MB/s" --> IQ
-  LV -- "720x480 yuv422p<br/>59.94 fps" --> OUT[ffplay today]
-  IQ -. "status JSON (stderr)" .-> S[(status)]
-  LV -. "status JSON (stderr)" .-> S
-  C[control] -- "freq R4, gain 12 (stdin)" --> IQ
+  FF -- "RTSP publish rxN" --> MTX[mediamtx]
+  SRV["wvrx-server<br/>discovery, restarts,<br/>web page, JSON API"]
+  SRV -- "freq R4 (stdin)" --> IQ
+  IQ -. "status JSON (stderr)" .-> SRV
+  LV -. "status JSON (stderr)" .-> SRV
+  MTX -- "RTSP :8554" --> OBS[OBS, FPV Trackside]
+  MTX -- "WebRTC :8889" --> WEB[web page]
+  SRV -- "HTTP :8080" --> WEB
 ```
 
 ## Hardware
@@ -43,7 +46,7 @@ mise install
 brew bundle
 ```
 
-mise installs Rust, Go and Ruby at the versions in `mise.toml`. `brew bundle` installs the `Brewfile`: cmake, ninja, libusb, ffmpeg, and the MIPS binutils that wifi-sdr uses to build its on-chip program.
+mise installs Rust, Go and Ruby at the versions in `mise.toml`. `brew bundle` installs the `Brewfile`: cmake, ninja, libusb, ffmpeg, mediamtx, and the MIPS binutils that wifi-sdr uses to build its on-chip program.
 
 ```bash
 rake build iq
@@ -53,19 +56,28 @@ builds the Rust tools into `target/release` and `wvrx-iq` into `target/iqsrc`. T
 
 ## Running
 
-Watch an analog channel live, here Raceband R4:
+Run the server on the attached adapters, then open http://localhost:8080:
+
+```bash
+rake server
+```
+
+Each adapter becomes a receiver (`rx1`, `rx2`, ...) with a live feed and band and channel buttons on the web page. OBS and FPV Trackside take the feeds as RTSP at `rtsp://<mac>:8554/rx1` and so on. `rake server FAKE=2` runs two test-pattern receivers without touching an adapter. [docs/topics/server.md](docs/topics/server.md) covers the flags and the API.
+
+Channels are named by band and number as in Betaflight's VTX tables (A, B, E, F, R and L, 1 to 8); a frequency in MHz also works.
+
+To watch one adapter without the server, here on Raceband R4:
 
 ```bash
 rake 'live[R4]'
 ```
-
-Channels are named by band and number as in Betaflight's VTX tables (A, B, E, F, R and L, 1 to 8); a frequency in MHz also works.
 
 `ARGS` passes options to `wvrx-iq`, for example `ARGS='--rate 40'` or `ARGS='--gain 12'`. `rake -T` lists the other tasks. [docs/topics/analog.md](docs/topics/analog.md) covers the processing chain, the control commands and the status output.
 
 ## Layout
 
 - `iqsrc/`: `wvrx-iq`, which opens one adapter and writes I/Q frames to stdout.
+- `server/`: `wvrx-server`, the Go control server and its web page.
 - `decoder/`: the Rust decoders and tools (`wvrx-live`, `wvrx-analog`, `wvrx-replay`, `wvrx-iq-replay`).
 - `patches/`: macOS patches for wifi-sdr.
 - `docs/`: the plan, topics, experiment notes and a ledger of what was tried. Start at [docs/INDEX.md](docs/INDEX.md).
