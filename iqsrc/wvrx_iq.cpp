@@ -81,6 +81,8 @@ bool write_all(const void *p, size_t n) {
 }
 
 double mhz_or_hz(const char *v) {
+  if (std::fabs(std::strtod(v, nullptr)) < 1e5)
+    return std::strtod(v, nullptr) * 1e6;
   const double f = std::strtod(v, nullptr);
   return f < 1e5 ? f * 1e6 : f;
 }
@@ -92,10 +94,14 @@ constexpr double kLevelLow = 450, kLevelHigh = 900, kLevelFar = 1000;
 
 // The receiver notches its own centre (DC), and FM video crossing it bands at whatever brightness sits there; so
 // at 40 MS/s the centre goes this far above the carrier, and wvrx-live mixes the carrier back down.
-std::atomic<double> carrier{5800e6}, offset_req{-1};
+std::atomic<double> carrier{5800e6}, offset_req{NAN};
 double offset_for(int rate_sel) {
   const double o = offset_req.load();
-  return o >= 0 ? o : rate_sel <= 1 ? 10e6 : 0;
+  if (!std::isnan(o)) return o;
+  if (rate_sel <= 1) return 10e6;
+  // At 20 MS/s the first 5 MHz grid point at least 4 MHz above the carrier puts the notch above white.
+  const double c = carrier.load();
+  return std::ceil((c + 4e6) / 5e6) * 5e6 - c;
 }
 
 int rate_sel_of(double msps) { return msps > 30 ? 1 : 2; }
