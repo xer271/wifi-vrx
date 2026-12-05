@@ -3,7 +3,8 @@
 //! vertical sync, and sample the active picture.
 
 use super::chroma::{self, Chroma};
-use super::demod::FS;
+use super::demod::{FS, kaiser_sinc};
+use num_complex::Complex32 as C32;
 
 #[derive(Debug, PartialEq)]
 pub struct Standard {
@@ -70,6 +71,17 @@ pub struct Field {
     pub cr: Vec<u8>,
     /// Lines that had an hsync where expected.
     pub locked: usize,
+    /// Luma noise on the sync tip, in Y levels (standard deviation).
+    pub noise: f32,
+    /// Lines whose colour was held from the line before because of an FM click.
+    pub clicks: usize,
+}
+
+impl Field {
+    pub fn new(std: &'static Standard, parity: u8) -> Self {
+        let n = WIDTH * std.lines;
+        Field { std, parity, y: vec![16; n], cb: vec![128; n / 2], cr: vec![128; n / 2], locked: 0, noise: 0.0, clicks: 0 }
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -98,10 +110,18 @@ struct Lock {
     in_vsync: bool,
     field: Option<Field>,
     chroma: Option<Chroma>,
+    /// Luma filter.
+    yh: Vec<f32>,
+    /// The last line's U + jV per chroma pixel, raw, for the two-line comb; empty at a field's start.
+    prev_uv: Vec<C32>,
+    /// Sum of the tip's variance over the field's lines, and their count.
+    noise: (f32, u32),
 }
 
 pub struct Decoder {
     seg: Vec<f32>,
+    tipseg: (Vec<f32>, Vec<f32>),
+    uv: Vec<C32>,
     line: chroma::Line,
     buf: Vec<f32>,
     /// Stream index of buf[0].
@@ -114,6 +134,8 @@ const ACQ: usize = 160_000;
 /// Edge search window around the predicted edge, in samples (1.5 µs).
 const WIN: usize = 30;
 const LOST_AFTER: u32 = 40;
+/// A jump between samples, as a fraction of black to white, that only an FM click makes.
+const CLICK: f32 = 0.5;
 
 fn catmull_rom(v: &[f32], t: f64) -> f32 {
     let i = t.floor() as usize;
@@ -132,6 +154,8 @@ impl Decoder {
     pub fn new() -> Self {
         Decoder {
             seg: vec![],
+            tipseg: (vec![], vec![]),
+            uv: vec![],
             line: chroma::Line { y: vec![], uv: vec![] },
             buf: vec![],
             b0: 0,
@@ -213,6 +237,12 @@ impl Decoder {
                         in_vsync: false,
                         field: None,
                         chroma: std.fsc.map(Chroma::new),
+                        yh: match std.fsc {
+                            Some(fsc) => chroma::luma_filter(fsc),
+                            None => kaiser_sinc(25, 3.0e6 / FS, 5.0),
+                        },
+                        prev_uv: vec![],
+                        noise: (0.0, 0),
                     });
                     return true;
                 }
@@ -274,16 +304,19 @@ impl Decoder {
             let second_half = low(at(half + 6.0), at(2.0 * half - 2.0)) > 0.6;
             let vs = first_half || second_half;
             if vs && !l.in_vsync {
-                if let Some(f) = l.field.take()
+                if let Some(mut f) = l.field.take()
                     && f.locked > f.std.lines / 2
                 {
+                    let frac = std.sync / (l.blank - l.tip);
+                    f.noise = (l.noise.0 / l.noise.1.max(1) as f32).sqrt() * 219.0 * frac;
                     self.stats.fields += 1;
                     out.push(f);
                 }
                 let parity = if first_half { 0 } else { 1 };
                 l.line = Some(0);
-                let n = WIDTH * std.lines;
-                l.field = Some(Field { std, parity, y: vec![16; n], cb: vec![128; n / 2], cr: vec![128; n / 2], locked: 0 });
+                l.field = Some(Field::new(std, parity));
+                l.prev_uv.clear();
+                l.noise = (0.0, 0);
             }
             l.in_vsync = vs;
             if !vs {
@@ -304,33 +337,67 @@ impl Decoder {
                     let i1 = (t0 + WIDTH as f64 * step) as usize + 2 * chroma::DELAY;
                     self.seg.clear();
                     self.seg.extend(v[i0..i1].iter().map(|x| s * x - l.blank));
+                    // Noise on the sync tip, through the luma filter.
+                    let (ts, tf) = &mut self.tipseg;
+                    ts.clear();
+                    ts.extend(v[at(0.5)..at(4.5)].iter().map(|x| s * x));
+                    chroma::fir(ts, &l.yh, tf);
+                    let d = l.yh.len() / 2;
+                    let tc = &tf[d..tf.len() - d];
+                    let m = tc.iter().sum::<f32>() / tc.len() as f32;
+                    l.noise.0 += tc.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / tc.len() as f32;
+                    l.noise.1 += 1;
                     let ln = &mut self.line;
-                    let mut colour = None;
-                    if let Some(c) = l.chroma.as_mut() {
-                        let b0 = 2 * chroma::DELAY;
-                        c.line(&self.seg, self.b0 + i0 as u64, b0..b0 + ((std.porch.1 - std.porch.0) * us) as usize, ln);
-                        // Colour gain from the burst (nominally 20 % of black to white); no colour without one.
-                        let burst = c.burst.norm() * frac;
-                        if burst > 0.05 {
-                            colour = Some(0.2 / c.burst.norm());
-                        }
-                    } else {
-                        ln.y.clear();
-                        ln.y.extend_from_slice(&self.seg);
-                    }
+                    chroma::fir(&self.seg, &l.yh, &mut ln.y);
                     let t0 = t0 - i0 as f64;
                     let dst = &mut f.y[row * WIDTH..(row + 1) * WIDTH];
                     for (j, p) in dst.iter_mut().enumerate() {
                         let x = catmull_rom(&ln.y, t0 + j as f64 * step);
                         *p = (16.0 + 219.0 * x * frac).clamp(0.0, 255.0) as u8;
                     }
+                    let mut colour = None;
+                    if let Some(c) = l.chroma.as_mut() {
+                        let b0 = 2 * chroma::DELAY;
+                        c.line(&self.seg, self.b0 + i0 as u64, b0..b0 + ((std.porch.1 - std.porch.0) * us) as usize, ln);
+                        // Colour gain from the burst (nominally 20 % of black to white); no colour without one.
+                        if c.burst.norm() * frac > 0.05 {
+                            colour = Some(0.2 / c.burst.norm());
+                        }
+                    }
                     if let Some(acc) = colour {
-                        let (cb, cr) = (&mut f.cb[row * WIDTH / 2..], &mut f.cr[row * WIDTH / 2..]);
-                        for q in 0..WIDTH / 2 {
+                        let uv = &mut self.uv;
+                        uv.clear();
+                        uv.extend((0..WIDTH / 2).map(|q| {
                             let t = (t0 + (2 * q) as f64 * step + 0.5 * step - chroma::DELAY as f64) / chroma::DEC as f64;
                             let j = t as usize;
                             let w = (t - j as f64) as f32;
-                            let uv = (ln.uv[j] * (1.0 - w) + ln.uv[j + 1] * w) * acc;
+                            (ln.uv[j] * (1.0 - w) + ln.uv[j + 1] * w) * acc
+                        }));
+                        // An FM click is a jump far steeper than any picture edge; it rings through the chroma band
+                        // as a dash of saturated colour, so the line keeps the last line's colour instead.
+                        let a0 = (t0 as usize).max(1);
+                        let a1 = ((t0 + WIDTH as f64 * step) as usize).min(self.seg.len());
+                        let jump = self.seg[a0 - 1..a1].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+                        let click = jump * frac > CLICK;
+                        if click {
+                            f.clicks += 1;
+                        }
+                        let prev = &mut l.prev_uv;
+                        if click && !prev.is_empty() {
+                            uv.copy_from_slice(prev);
+                        } else if !click {
+                            // Luma that leaks into chroma flips sign line to line against the subcarrier, while
+                            // chroma doesn't, so a two-line average cancels it.
+                            if prev.is_empty() {
+                                prev.extend_from_slice(uv);
+                            } else {
+                                for (u, p) in uv.iter_mut().zip(prev.iter_mut()) {
+                                    (*u, *p) = (0.5 * (*u + *p), *u);
+                                }
+                            }
+                        }
+                        let (cb, cr) = (&mut f.cb[row * WIDTH / 2..], &mut f.cr[row * WIDTH / 2..]);
+                        for (q, uv) in uv.iter().enumerate() {
                             // BT.601 from NTSC's U = 0.492 (B - Y), V = 0.877 (R - Y).
                             cb[q] = (128.0 + 126.3 / 0.492 * uv.re).clamp(0.0, 255.0) as u8;
                             cr[q] = (128.0 + 159.7 / 0.877 * uv.im).clamp(0.0, 255.0) as u8;

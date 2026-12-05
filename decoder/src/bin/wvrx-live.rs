@@ -54,8 +54,7 @@ fn write_field(out: &mut impl Write, f: &Field) -> std::io::Result<()> {
 }
 
 fn blank(std: &'static Standard) -> Field {
-    let n = video::WIDTH * std.lines;
-    Field { std, parity: 0, y: vec![16; n], cb: vec![128; n / 2], cr: vec![128; n / 2], locked: 0 }
+    Field::new(std, 0)
 }
 
 fn main() {
@@ -69,7 +68,7 @@ fn main() {
     let mut generation = None;
     let mut std: &'static Standard = &NTSC;
     // Input time, in fields' worth, since the last field went out: past two, send a blank one to keep players going.
-    let (mut since_field, mut fields_s, mut drops) = (0.0f64, 0u32, 0u64);
+    let (mut since_field, mut fields_s, mut drops) = (0.0f64, Second::default(), 0u64);
     let mut cpu = std::time::Duration::ZERO;
     let mut next_status = Instant::now();
     loop {
@@ -105,7 +104,9 @@ fn main() {
         for fl in fields.drain(..) {
             std = fl.std;
             since_field = 0.0;
-            fields_s += 1;
+            fields_s.fields += 1;
+            fields_s.clicks += fl.clicks;
+            fields_s.noise = fl.noise;
             if video_out && write_field(&mut out, &fl).is_err() {
                 return;
             }
@@ -118,7 +119,7 @@ fn main() {
         }
         if Instant::now() >= next_status {
             status(&dec, std, fields_s, drops, cpu);
-            fields_s = 0;
+            fields_s = Second::default();
             cpu = std::time::Duration::ZERO;
             next_status += std::time::Duration::from_secs(1);
         }
@@ -126,12 +127,22 @@ fn main() {
     status(&dec, std, fields_s, drops, cpu);
 }
 
-fn status(dec: &video::Decoder, std: &Standard, fields_s: u32, drops: u64, cpu: std::time::Duration) {
+#[derive(Default)]
+struct Second {
+    fields: u32,
+    clicks: usize,
+    noise: f32,
+}
+
+fn status(dec: &video::Decoder, std: &Standard, sec: Second, drops: u64, cpu: std::time::Duration) {
     let s = &dec.stats;
     eprintln!(
-        "{{\"locked\":{},\"std\":\"{}\",\"fields\":{fields_s},\"acquisitions\":{},\"losses\":{},\"drops\":{drops},\"cpu\":{:.3}}}",
+        "{{\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"drops\":{drops},\"cpu\":{:.3}}}",
         dec.locked(),
         std.name,
+        sec.fields,
+        sec.clicks,
+        sec.noise,
         s.acquisitions,
         s.losses,
         cpu.as_secs_f64()
