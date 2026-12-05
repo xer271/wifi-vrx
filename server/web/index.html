@@ -32,6 +32,8 @@
   button.on small { color: #dbe9ff; }
   .meta { display: flex; gap: 14px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
   .meta code { color: var(--text); user-select: all; }
+  .url { display: flex; align-items: center; gap: 6px; }
+  .url button { flex: none; min-width: 0; padding: 2px 6px; font-size: 12px; font-weight: 400; color: var(--muted); }
   .empty { color: var(--muted); padding: 40px 20px; }
 </style>
 </head>
@@ -85,7 +87,17 @@ function card(rx) {
     return btn;
   });
   c.meta = el('div', 'meta');
-  controls.append(c.bandRow, c.chanRow, c.meta);
+  const url = el('div', 'meta url');
+  const code = el('code', '', rx.rtsp);
+  const copy = el('button', '', 'Copy');
+  copy.title = 'Copy the RTSP address';
+  copy.onclick = async () => {
+    await copyText(rx.rtsp);
+    copy.textContent = 'Copied';
+    setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
+  };
+  url.append(el('span', '', 'RTSP'), code, copy);
+  controls.append(c.bandRow, c.chanRow, c.meta, url);
   c.root.append(top, video, controls);
   return c;
 }
@@ -122,12 +134,28 @@ function draw(c, rx) {
   if (rx.iq && rx.iq.level !== undefined) facts.push(`level ${Math.round(rx.iq.level)}`);
   if (rx.bus) facts.push(`USB ${rx.bus}-${rx.port}`);
   if (rx.fake) facts.push('fake');
-  c.meta.innerHTML = '';
-  c.meta.append(...facts.map(f => el('span', '', f)));
-  const rtsp = el('span', '', 'RTSP ');
-  rtsp.append(el('code', '', rx.rtsp));
-  c.meta.append(rtsp);
-  if (why) c.meta.append(el('span', '', why));
+  if (why) facts.push(why);
+  const text = facts.join('\n');
+  if (c.facts !== text) {
+    c.facts = text;
+    c.meta.replaceChildren(...facts.map(f => el('span', '', f)));
+  }
+}
+
+// navigator.clipboard needs a secure context (a LAN address over plain HTTP is not) and may be refused.
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {}
+  const t = el('textarea');
+  t.value = text;
+  t.style.position = 'fixed';
+  t.style.opacity = '0';
+  document.body.append(t);
+  t.select();
+  document.execCommand('copy');
+  t.remove();
 }
 
 async function refresh() {
