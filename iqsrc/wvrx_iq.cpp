@@ -8,7 +8,7 @@
 // f64 shift_hz; little-endian) and then the samples as int16 I, Q (the 12-bit values, unscaled). flags bit 0: a
 // bank was dropped before this one. shift_hz: the requested frequency less the hardware centre, which the
 // consumer mixes to 0 Hz. gen changes when the stream restarts (reset any lock).
-// stdin, one command a line: "freq MHZ", "gain DB", "agc", "rate 20|40". stderr: a JSON status line a second.
+// stdin, one command a line: "freq MHZ", "gain DB", "agc", "auto" (host gain control, the default), "rate 20|40". stderr: a JSON status line a second.
 //
 // The sink runs on libusb's event thread and only copies; unpacking and writing happen on the main thread.
 #include <algorithm>
@@ -18,6 +18,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -84,6 +85,11 @@ double mhz_or_hz(const char *v) {
   return f < 1e5 ? f * 1e6 : f;
 }
 
+// Host-side gain control, unless a gain or the chip's AGC was asked for: the chip's AGC hunts on FM video, and
+// past an I/Q magnitude of about 1100 the front end compresses and the picture fills with colour noise.
+std::atomic<bool> level_auto{true};
+constexpr double kLevelLow = 450, kLevelHigh = 900, kLevelFar = 1000;
+
 int rate_sel_of(double msps) { return msps > 30 ? 1 : 2; }
 
 void control(Receiver &rx) {
@@ -99,9 +105,11 @@ void control(Receiver &rx) {
     if (c == "freq" && n == 2)
       s.freq = v < 1e5 ? v * 1e6 : v;
     else if (c == "gain" && n == 2)
-      s.gain_db = v, s.agc = false;
+      s.gain_db = v, s.agc = false, level_auto = false;
     else if (c == "agc")
-      s.agc = true;
+      s.agc = true, level_auto = false;
+    else if (c == "auto")
+      s.agc = false, level_auto = true;
     else if (c == "rate" && n == 2)
       s.rate_sel = rate_sel_of(v);
     else {
@@ -208,8 +216,7 @@ int main(int argc, char **argv) {
   RxSettings set;
   set.freq = 5800e6;
   set.rate_sel = 2;
-  // 40 overloads on a VTX across the desk; 20 and 30 both decode cleanly.
-  set.gain_db = 30;
+  set.gain_db = 20;
   int bus = -1;
   std::string port;
   bool path_b = false;
@@ -219,8 +226,8 @@ int main(int argc, char **argv) {
     const char *v = i + 1 < argc ? argv[i + 1] : "";
     if (k == "--freq") set.freq = mhz_or_hz(v), i++;
     else if (k == "--rate") set.rate_sel = rate_sel_of(std::strtod(v, nullptr)), i++;
-    else if (k == "--gain") set.gain_db = std::strtod(v, nullptr), i++;
-    else if (k == "--agc") set.agc = true;
+    else if (k == "--gain") set.gain_db = std::strtod(v, nullptr), level_auto = false, i++;
+    else if (k == "--agc") set.agc = true, level_auto = false;
     else if (k == "--path") path_b = std::string(v) == "b", i++;
     else if (k == "--bus") bus = std::atoi(v), i++;
     else if (k == "--port") port = v, i++;
@@ -274,6 +281,8 @@ int main(int argc, char **argv) {
   const auto t0 = std::chrono::steady_clock::now();
   auto next_status = t0;
   std::vector<int16_t> out(kBank / 8 * 2);
+  double power = 0, level = 0;
+  size_t power_n = 0;
   for (;;) {
     const auto now = std::chrono::steady_clock::now();
     if (seconds > 0 && std::chrono::duration<double>(now - t0).count() >= seconds)
@@ -282,10 +291,10 @@ int main(int argc, char **argv) {
       const RxStatus st = rx.status();
       std::fprintf(stderr,
                    "{\"ev\":\"status\",\"state\":\"%s\",\"banks\":%llu,\"drops\":%llu,\"restarts\":%llu,\"centre_hz\":%.0f,"
-                   "\"fs\":%.0f,\"error\":\"%s\"}\n",
+                   "\"fs\":%.0f,\"gain\":%.1f,\"level\":%.0f,\"error\":\"%s\"}\n",
                    rx_state_name(st.state), static_cast<unsigned long long>(st.banks),
                    static_cast<unsigned long long>(drops.load()), static_cast<unsigned long long>(st.restarts),
-                   st.centre_hz, st.fs, st.error.c_str());
+                   st.centre_hz, st.fs, rx.settings().gain_db, level, st.error.c_str());
       next_status += std::chrono::seconds(1);
       if (st.state == RxState::Lost || st.state == RxState::Error)
         break;
@@ -303,6 +312,20 @@ int main(int argc, char **argv) {
       std::memcpy(&w, s.data + 8 * i, 8);
       out[2 * i] = static_cast<int16_t>(path_b ? path_b_i(w, s.meta.cu) : la_i(w));
       out[2 * i + 1] = static_cast<int16_t>(path_b ? path_b_q(w, s.meta.cu) : la_q(w));
+      power += double(out[2 * i]) * out[2 * i] + double(out[2 * i + 1]) * out[2 * i + 1];
+    }
+    power_n += words;
+    if (power_n >= 4'000'000) {
+      level = std::sqrt(power / power_n);
+      power = 0;
+      power_n = 0;
+      RxSettings g = rx.settings();
+      const double step = level > kLevelFar ? -6 : level > kLevelHigh ? -2 : level < kLevelLow ? 2 : 0;
+      const double to = std::clamp(g.gain_db + step, 0.0, caps.gain_max);
+      if (level_auto && !g.agc && to != g.gain_db) {
+        g.gain_db = to;
+        rx.set(g);
+      }
     }
     Header h;
     h.flags = s.dropped_before ? 1 : 0;
