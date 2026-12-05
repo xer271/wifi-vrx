@@ -98,6 +98,8 @@ pub struct Stats {
 
 struct Lock {
     std: &'static Standard,
+    /// Stream index of the last edge where the standard was detected afresh.
+    detected: f64,
     sign: f32,
     /// Stream index of the last line's leading edge, and the tracked line period.
     edge: f64,
@@ -121,6 +123,36 @@ struct Lock {
     noise: (f32, u32),
 }
 
+impl Lock {
+    fn new(std: &'static Standard, sign: f32, edge: f64, tip: f32, blank: f32) -> Self {
+        Lock {
+            std,
+            detected: edge,
+            sign,
+            edge,
+            period: std.line,
+            tip,
+            blank,
+            misses: 0,
+            line: Some(0),
+            in_vsync: false,
+            field: Some(Field::new(std, 0)),
+            chroma: std.fsc.map(Chroma::new),
+            yh: match std.fsc {
+                Some(fsc) => chroma::luma_filter(fsc),
+                None => kaiser_sinc(25, 3.0e6 / FS, 5.0),
+            },
+            prev_uv: vec![],
+            prev_seg: (vec![], 0.0),
+            noise: (0.0, 0),
+        }
+    }
+
+    fn lost(&self) -> bool {
+        self.misses > LOST_AFTER
+    }
+}
+
 pub struct Decoder {
     seg: Vec<f32>,
     tipseg: (Vec<f32>, Vec<f32>),
@@ -130,14 +162,17 @@ pub struct Decoder {
     buf: Vec<f32>,
     /// Stream index of buf[0].
     b0: u64,
-    lock: Option<Lock>,
+    lock: Lock,
     pub stats: Stats,
 }
 
+/// Samples the standard is detected on (8 ms).
 const ACQ: usize = 160_000;
 /// Edge search window around the predicted edge, in samples (1.5 µs).
 const WIN: usize = 30;
 const LOST_AFTER: u32 = 40;
+/// Misses after which the edge is looked for across the whole line, not just near where it should be.
+const WIDE_AFTER: u32 = 3;
 /// A jump between samples, as a fraction of black to white, that only an FM click makes.
 const CLICK: f32 = 0.5;
 
@@ -164,120 +199,110 @@ impl Decoder {
             line: chroma::Line { y: vec![], uv: vec![], band: vec![] },
             buf: vec![],
             b0: 0,
-            lock: None,
+            // Until a signal is found, a flywheel at NTSC timing with typical levels, so noise shows as snow.
+            lock: Lock { misses: LOST_AFTER + 1, ..Lock::new(&NTSC, 1.0, 0.0, -4.4, -2.15) },
             stats: Stats::default(),
         }
     }
 
     pub fn locked(&self) -> bool {
-        self.lock.is_some()
+        !self.lock.lost()
     }
 
     pub fn push(&mut self, x: &[f32], out: &mut Vec<Field>) {
         self.buf.extend_from_slice(x);
-        loop {
-            if self.lock.is_none() && !self.acquire() {
-                break;
-            }
-            if !self.lines(out) {
-                break;
-            }
-        }
-        let keep = match &self.lock {
-            Some(l) => ((l.edge as u64).saturating_sub(self.b0 + 64)) as usize,
-            None => self.buf.len().saturating_sub(ACQ),
-        };
+        self.lines(out);
+        // ACQ samples behind the edge stay, for detecting the standard while lost.
+        let keep = ((self.lock.edge.max(0.0) as u64).saturating_sub(self.b0 + 64 + ACQ as u64)) as usize;
         if keep > 1 << 16 {
             self.buf.drain(..keep);
             self.b0 += keep as u64;
         }
     }
 
-    /// Polarity and standard: the sign whose low tail makes hsync-wide pulses one line apart.
-    fn acquire(&mut self) -> bool {
-        while self.buf.len() >= ACQ {
-            let w = &self.buf[..ACQ];
-            let mut best: Option<(usize, f32, &'static Standard, f32, f32, usize)> = None;
-            for sign in [1f32, -1.0] {
-                let mut s: Vec<f32> = w.iter().step_by(4).map(|v| sign * v).collect();
-                s.sort_unstable_by(f32::total_cmp);
-                let pc = |p: f64| s[((s.len() - 1) as f64 * p) as usize];
-                let (tip, blank) = (pc(0.02), pc(0.25));
-                let thr = 0.5 * (tip + blank);
-                let mut edges = vec![];
-                let mut i = 1;
-                while i < ACQ {
-                    if sign * w[i - 1] >= thr && sign * w[i] < thr {
-                        let mut j = i;
-                        while j < ACQ && sign * w[j] < thr {
-                            j += 1;
-                        }
-                        if (70..=120).contains(&(j - i)) {
-                            edges.push(i);
-                        }
-                        i = j;
+    /// Polarity, standard and levels from w: the sign whose low tail makes hsync-wide pulses one line apart. Returns
+    /// (sign, standard, tip, blank, index of an edge in w).
+    fn detect(w: &[f32]) -> Option<(f32, &'static Standard, f32, f32, usize)> {
+        let mut best: Option<(usize, f32, &'static Standard, f32, f32, usize)> = None;
+        for sign in [1f32, -1.0] {
+            let mut s: Vec<f32> = w.iter().step_by(4).map(|v| sign * v).collect();
+            s.sort_unstable_by(f32::total_cmp);
+            let pc = |p: f64| s[((s.len() - 1) as f64 * p) as usize];
+            let (tip, blank) = (pc(0.02), pc(0.25));
+            let thr = 0.5 * (tip + blank);
+            let mut edges = vec![];
+            let mut i = 1;
+            while i < w.len() {
+                if sign * w[i - 1] >= thr && sign * w[i] < thr {
+                    let mut j = i;
+                    while j < w.len() && sign * w[j] < thr {
+                        j += 1;
                     }
-                    i += 1;
-                }
-                for std in [&NTSC, &PAL] {
-                    let hits = edges.windows(2).filter(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 6.0).count();
-                    if hits > best.map_or(0, |b| b.0) {
-                        let first = edges.windows(2).find(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 6.0);
-                        best = Some((hits, sign, std, tip, blank, first.unwrap()[0]));
+                    if (70..=120).contains(&(j - i)) {
+                        edges.push(i);
                     }
+                    i = j;
                 }
+                i += 1;
             }
-            match best {
-                Some((hits, sign, std, tip, blank, first)) if hits > 40 => {
-                    self.stats.acquisitions += 1;
-                    self.lock = Some(Lock {
-                        std,
-                        sign,
-                        edge: (self.b0 + first as u64) as f64 - 1.0,
-                        period: std.line,
-                        tip,
-                        blank,
-                        misses: 0,
-                        line: None,
-                        in_vsync: false,
-                        field: None,
-                        chroma: std.fsc.map(Chroma::new),
-                        yh: match std.fsc {
-                            Some(fsc) => chroma::luma_filter(fsc),
-                            None => kaiser_sinc(25, 3.0e6 / FS, 5.0),
-                        },
-                        prev_uv: vec![],
-                        prev_seg: (vec![], 0.0),
-                        noise: (0.0, 0),
-                    });
-                    return true;
-                }
-                _ => {
-                    self.buf.drain(..ACQ / 2);
-                    self.b0 += (ACQ / 2) as u64;
+            for std in [&NTSC, &PAL] {
+                let hits = edges.windows(2).filter(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 6.0).count();
+                if hits > best.map_or(0, |b| b.0) {
+                    let first = edges.windows(2).find(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 6.0);
+                    best = Some((hits, sign, std, tip, blank, first.unwrap()[0]));
                 }
             }
         }
-        false
+        best.filter(|b| b.0 > 40).map(|(_, sign, std, tip, blank, first)| (sign, std, tip, blank, first))
     }
 
-    /// Lines while the buffer holds them; false when it needs more samples, true when the lock was lost.
-    fn lines(&mut self, out: &mut Vec<Field>) -> bool {
+    /// While lost, look for a signal of any polarity and standard on the samples before the edge, and if one is there
+    /// put the line clock on its edges.
+    fn redetect(&mut self) {
+        let l = &mut self.lock;
+        l.detected = l.edge;
+        let i = (l.edge - self.b0 as f64) as usize;
+        if i < ACQ {
+            return;
+        }
+        let Some((sign, std, tip, blank, first)) = Self::detect(&self.buf[i - ACQ..i]) else { return };
+        let first = (self.b0 + (i - ACQ + first) as u64) as f64 - 1.0;
+        let edge = first + ((l.edge - first) / std.line).round() * std.line;
+        if std::ptr::eq(std, l.std) {
+            (l.sign, l.tip, l.blank, l.edge, l.misses) = (sign, tip, blank, edge, 0);
+        } else {
+            *l = Lock::new(std, sign, edge, tip, blank);
+        }
+        self.stats.acquisitions += 1;
+    }
+
+    /// Lines while the buffer holds them. Without hsyncs the line clock runs on at its last period (a flywheel), so
+    /// noise still makes fields of snow and a returning signal lands back in place.
+    fn lines(&mut self, out: &mut Vec<Field>) {
         loop {
-            let l = self.lock.as_mut().unwrap();
+            if self.lock.lost() && self.lock.edge - self.lock.detected >= (ACQ / 2) as f64 {
+                self.redetect();
+            }
+            let l = &mut self.lock;
             let std = l.std;
             let pred = l.edge + l.period;
             let lo = (pred - self.b0 as f64) as usize - WIN;
             if lo + WIN + l.period as usize + 2 * WIN + 4 > self.buf.len() {
-                return false;
+                return;
             }
             let v = &self.buf;
             let s = l.sign;
             let mid = 0.5 * (l.tip + l.blank);
-            // The first falling crossing in the window that stays low for most of a microsecond.
+            // The first falling crossing in the window that stays low for most of a microsecond; once hsyncs have been
+            // missing, it must stay low for an hsync's width, which noise rarely does.
+            let strict = l.misses >= WIDE_AFTER;
             let mut found = None;
             for i in lo + 1..lo + 2 * WIN {
-                if s * v[i - 1] >= mid && s * v[i] < mid && (i..i + 20).filter(|&k| s * v[k] < mid).count() >= 16 {
+                if s * v[i - 1] >= mid
+                    && s * v[i] < mid
+                    && (i..i + 20).filter(|&k| s * v[k] < mid).count() >= 16
+                    && (!strict || pulse_width(v, s, mid, i).is_some())
+                {
                     let (a, b) = (s * v[i - 1], s * v[i]);
                     found = Some((i - 1) as f64 + ((a - mid) / (a - b)) as f64 + self.b0 as f64);
                     break;
@@ -288,15 +313,19 @@ impl Decoder {
                     let err = e - pred;
                     l.edge = pred + 0.3 * err;
                     l.period = (l.period + 0.01 * err).clamp(std.line - 8.0, std.line + 8.0);
+                    if l.lost() {
+                        self.stats.acquisitions += 1;
+                    }
                     l.misses = 0;
                 }
                 None => {
-                    l.edge = pred;
+                    // A pulse elsewhere in the line moves the clock there, but it still counts as a miss until the
+                    // next line finds its hsync where this one predicts.
+                    let wide = (l.misses >= WIDE_AFTER).then(|| hsync_near(v, s, mid, pred - self.b0 as f64, l.period));
+                    l.edge = wide.flatten().map_or(pred, |e| e + self.b0 as f64);
                     l.misses += 1;
-                    if l.misses > LOST_AFTER {
-                        self.lock = None;
+                    if l.misses == LOST_AFTER + 1 {
                         self.stats.losses += 1;
-                        return true;
                     }
                 }
             }
@@ -308,25 +337,36 @@ impl Decoder {
             let half = l.period / us / 2.0;
             let first_half = low(at(6.0), at(half - 2.0)) > 0.6;
             let second_half = low(at(half + 6.0), at(2.0 * half - 2.0)) > 0.6;
-            let vs = first_half || second_half;
-            if vs && !l.in_vsync {
-                if let Some(mut f) = l.field.take()
-                    && f.locked > f.std.lines / 2
-                {
+            // Only lines with an hsync can be vertical sync; noise is often low for half a line.
+            let vs = found.is_some() && (first_half || second_half);
+            // No vertical sync a line after one was due: start the next field anyway.
+            let overdue = l.line.is_some_and(|n| n > std.lines_per_frame / 2 + 1);
+            if (vs && !l.in_vsync) || overdue {
+                let parity = match (vs, &l.field) {
+                    (true, _) => u8::from(!first_half),
+                    (false, Some(f)) => 1 - f.parity,
+                    (false, None) => 0,
+                };
+                // Rows a short field never reaches keep the last field's picture or snow rather than going black.
+                let mut next = Field::new(std, parity);
+                if let Some(mut f) = l.field.take() {
                     let frac = std.sync / (l.blank - l.tip);
                     f.noise = (l.noise.0 / l.noise.1.max(1) as f32).sqrt() * 219.0 * frac;
+                    next.y.clone_from(&f.y);
+                    next.cb.clone_from(&f.cb);
+                    next.cr.clone_from(&f.cr);
                     self.stats.fields += 1;
                     out.push(f);
                 }
-                let parity = if first_half { 0 } else { 1 };
                 l.line = Some(0);
-                l.field = Some(Field::new(std, parity));
+                l.field = Some(next);
                 l.prev_uv.clear();
                 l.prev_seg.0.clear();
                 l.noise = (0.0, 0);
             }
             l.in_vsync = vs;
-            if !vs {
+            // Levels only from lines with an hsync: noise would pull the tip and blanking together.
+            if !vs && found.is_some() {
                 let mean = |a: usize, b: usize| (a..b).map(|k| s * v[k]).sum::<f32>() / (b - a) as f32;
                 let tip = mean(at(1.0), at(4.0));
                 let blank = mean(at(std.porch.0), at(std.porch.1));
@@ -373,7 +413,7 @@ impl Decoder {
                         let b0 = 2 * chroma::DELAY;
                         c.line(comb, self.b0 + i0 as u64, b0..b0 + ((std.porch.1 - std.porch.0) * us) as usize, ln);
                         // Colour gain from the burst (nominally 20 % of black to white); no colour without one.
-                        if c.burst.norm() * frac > 0.05 {
+                        if c.burst.norm() * frac > 0.05 && l.misses == 0 {
                             colour = Some(0.2 / c.burst.norm());
                         }
                         // Luma is the composite less the chroma band, which keeps vertical detail out of it.
@@ -419,6 +459,10 @@ impl Decoder {
                             cb[q] = (128.0 + 126.3 / 0.492 * uv.re).clamp(0.0, 255.0) as u8;
                             cr[q] = (128.0 + 159.7 / 0.877 * uv.im).clamp(0.0, 255.0) as u8;
                         }
+                    } else {
+                        let c = row * WIDTH / 2..(row + 1) * WIDTH / 2;
+                        f.cb[c.clone()].fill(128);
+                        f.cr[c].fill(128);
                     }
                     if found.is_some() {
                         f.locked += 1;
@@ -432,4 +476,34 @@ impl Decoder {
             self.stats.line_samples = l.period;
         }
     }
+}
+
+/// The width of the low pulse starting at v[i], if it is an hsync's (3.5 to 6 µs).
+fn pulse_width(v: &[f32], s: f32, mid: f32, i: usize) -> Option<usize> {
+    let end = (i + 121).min(v.len());
+    let w = (i..end).find(|&k| s * v[k] >= mid).unwrap_or(end) - i;
+    (70..=120).contains(&w).then_some(w)
+}
+
+/// The falling edge of an hsync-wide pulse within half a line of pred, the one nearest it.
+fn hsync_near(v: &[f32], s: f32, mid: f32, pred: f64, period: f64) -> Option<f64> {
+    let lo = (pred - period / 2.0).max(1.0) as usize;
+    let hi = ((pred + period / 2.0) as usize).min(v.len().saturating_sub(121));
+    let mut best: Option<f64> = None;
+    let mut i = lo;
+    while i < hi {
+        if s * v[i - 1] >= mid && s * v[i] < mid {
+            let w = pulse_width(v, s, mid, i);
+            if w.is_some() {
+                let (a, b) = (s * v[i - 1], s * v[i]);
+                let e = (i - 1) as f64 + ((a - mid) / (a - b)) as f64;
+                if best.is_none_or(|x| (x - pred).abs() > (e - pred).abs()) {
+                    best = Some(e);
+                }
+            }
+            i += w.unwrap_or(0);
+        }
+        i += 1;
+    }
+    best
 }

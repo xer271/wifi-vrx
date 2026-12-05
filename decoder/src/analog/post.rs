@@ -46,8 +46,10 @@ impl Post {
         // The threshold follows the noise: high enough that a weak signal's grain isn't taken for motion, and low
         // on a clean one, where anything more blends real motion into trails.
         let t = (3.0 * f.noise).round().clamp(0.0, 64.0) as i32;
+        // Snow without sync is left alone: blended, it smears into slow blotches.
         if self.tnr
             && t >= 2
+            && 2 * f.locked > f.std.lines
             && let Some(old) = &self.last[p]
             && old.y.len() == f.y.len()
         {
