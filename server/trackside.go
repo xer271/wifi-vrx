@@ -88,14 +88,8 @@ func channelOf(c tsChannel) (string, bool) {
 	if ch, mhz, err := channelMHz(c.Label); err == nil && mhz == c.Frequency {
 		return ch, true
 	}
-	for _, b := range bands {
-		for i, mhz := range b.MHz {
-			if mhz == c.Frequency {
-				return fmt.Sprintf("%s%d", b.Name, i+1), true
-			}
-		}
-	}
-	return "", false
+	ch, _, err := channelMHz(fmt.Sprint(c.Frequency))
+	return ch, err == nil
 }
 
 // plan gives each receiver its channel for the race: a receiver already on one of the race's channels keeps it, and

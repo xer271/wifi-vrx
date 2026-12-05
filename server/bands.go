@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -18,9 +19,26 @@ var bands = []struct {
 	{"L", [8]int{5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621}},
 }
 
-// channelMHz normalises a channel name such as "r4" to "R4" and gives its frequency.
+// channelMHz normalises a channel name such as "r4" to "R4", or names a frequency in MHz such as "5769", and gives
+// its frequency.
 func channelMHz(ch string) (string, int, error) {
 	ch = strings.ToUpper(strings.TrimSpace(ch))
+	if mhz, err := strconv.Atoi(ch); err == nil {
+		// Raceband first, so 5880 is R7 rather than F8.
+		for _, raceband := range []bool{true, false} {
+			for _, b := range bands {
+				if (b.Name == "R") != raceband {
+					continue
+				}
+				for i, f := range b.MHz {
+					if f == mhz {
+						return fmt.Sprintf("%s%d", b.Name, i+1), mhz, nil
+					}
+				}
+			}
+		}
+		return "", 0, fmt.Errorf("%d MHz is not a channel in the band table", mhz)
+	}
 	if len(ch) == 2 && ch[1] >= '1' && ch[1] <= '8' {
 		for _, b := range bands {
 			if b.Name[0] == ch[0] {
