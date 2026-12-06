@@ -116,6 +116,8 @@ function draw(c, rx) {
   // The WebRTC player freezes on the last frame when its stream is republished, so reconnect it.
   if (rx.state === 'running' && c.since && c.since !== rx.since) setTimeout(() => { c.frame.src = c.src; }, 1500);
   if (rx.state === 'running') c.since = rx.since;
+  // A retune from elsewhere (API, RotorHazard, FPV Trackside) shows its own band, not one browsed here.
+  if (c.last && c.last.channel !== rx.channel) c.band = null;
   c.last = rx;
   const ch = pending.get(rx.id) || rx.channel;
   const band = c.band || ch[0];
