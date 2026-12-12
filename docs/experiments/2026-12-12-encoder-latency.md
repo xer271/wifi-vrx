@@ -46,3 +46,5 @@ Glass to glass with the bench camera filming the latency clock, to add the radio
 
 - With `WVRX_STAMP=1`, replaying the Wi-Fi adapter's own R8 recording through `wvrx-server -replay` (wvrx-iq-replay, wvrx-live, ffmpeg with the new flags, mediamtx), the browser sees wvrx-live's frames 34 to 35 ms median after they are written (p90 36 ms over 235 frames).
 - wvrx-live's `wait_ms` (picture ready to frame out, on the 60 fps tick): 3 to 9 ms. Writing each new picture at once and having ffmpeg stamp frames by arrival (`-use_wallclock_as_timestamps 1`, `-fps_mode passthrough`) took this to 0.2 ms, but raised the browser's share from 30 to 37 ms with the same test stream, so it gained nothing and is not adopted.
+
+Live on R8 after these changes: ring backlog 0.4 to 1.6 ms, field ready to frame written 4 to 11 ms, frame written to browser 43 to 46 ms (median of three 4 s runs). Glass to glass from Nathan's photo of the latency clock: 83 ms (clock 48.007 against 47.924, 5 frames at 60 Hz), down from about 133 ms.
