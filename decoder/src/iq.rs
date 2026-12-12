@@ -1,4 +1,5 @@
-//! Readers for the IQ captures we have: wifi-sdr/kepyur `.cs16` and the C5's 8-bit `.bin` words.
+//! Readers for the IQ captures we have: wifi-sdr/kepyur `.cs16`, the C5's 8-bit `.bin` words, and wvrx-iq's own
+//! AVIQ stream saved as `.aviq`.
 
 use num_complex::Complex32 as C32;
 use std::io;
@@ -26,12 +27,22 @@ pub fn parse_c5(bytes: &[u8]) -> Vec<C32> {
         .collect()
 }
 
+/// Every frame's samples, joined; headers (and so any drops or retunes) are ignored.
+pub fn parse_aviq(mut bytes: &[u8]) -> io::Result<Vec<C32>> {
+    let (mut all, mut iq, mut raw) = (vec![], vec![], vec![]);
+    while crate::aviq::read_frame(&mut bytes, &mut iq, &mut raw)?.is_some() {
+        all.extend_from_slice(&iq);
+    }
+    Ok(all)
+}
+
 pub fn read(path: &Path) -> io::Result<Vec<C32>> {
     let bytes = std::fs::read(path)?;
     match path.extension().and_then(|e| e.to_str()) {
         Some("cs16") => Ok(parse_cs16(&bytes)),
         Some("bin") => Ok(parse_c5(&bytes)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "expected .cs16 or .bin")),
+        Some("aviq") => parse_aviq(&bytes),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "expected .cs16, .bin or .aviq")),
     }
 }
 
