@@ -21,10 +21,14 @@ type config struct {
 	IQ, Live, FFmpeg string
 	RTSPPort         int
 	Bitrate          string
+	// DigitalArgs go to wvrx-iq: the digital video centre offset and level, to tune on the Wi-Fi adapter.
+	DigitalArgs []string
+	// Replay, when set, stands wvrx-iq-replay with these arguments in for each adapter.
+	Replay []string
 }
 
-// The size of every receiver's stream, as wvrx-live writes it.
-const videoWidth, videoHeight = 720, 480
+// The size and rate of every receiver's stream, as wvrx-live writes it, analog or digital video.
+const videoWidth, videoHeight, videoRate = 1280, 720, 60
 
 // receiver is one adapter (or a fake) and the pipeline that turns it into an RTSP stream:
 // wvrx-iq | wvrx-live | ffmpeg (VideoToolbox H.264) -> mediamtx.
@@ -34,9 +38,14 @@ type receiver struct {
 	Port string
 	Fake bool
 
-	// engine is the decoder in use: "analog", or "digital" once there is a live digital video decoder (fakes pretend).
-	engine  string
-	mu      sync.Mutex
+	// engine is what a fake pretends to decode; a real pipeline reports its own mode.
+	engine string
+	usb    *usbBudget
+
+	mu sync.Mutex
+	// rate is what wvrx-iq was last told: "analog" (20 MS/s) or "digital" (40 MS/s).
+	rate    string
+	note    string
 	channel string
 	state   string
 	err     string
@@ -57,6 +66,8 @@ type receiverJSON struct {
 	MHz     int            `json:"mhz"`
 	State   string         `json:"state"`
 	Mode    string         `json:"mode"`
+	Rate    int            `json:"msps,omitempty"`
+	Note    string         `json:"note,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Since   time.Time      `json:"since"`
 	IQ      map[string]any `json:"iq,omitempty"`
@@ -76,10 +87,19 @@ func (r *receiver) snapshot() receiverJSON {
 	defer r.mu.Unlock()
 	_, mhz, _ := channelMHz(r.channel)
 	mode := "none"
-	if locked, _ := r.live["locked"].(bool); r.state == "running" && locked {
+	if m, ok := r.live["mode"].(string); ok && r.state == "running" {
+		mode = m
+	} else if locked, _ := r.live["locked"].(bool); r.state == "running" && locked {
 		mode = r.engine
 	}
-	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
+	rate := 0
+	switch r.rate {
+	case "analog":
+		rate = 20
+	case "digital":
+		rate = 40
+	}
+	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
 }
 
 func (r *receiver) setState(s, err string) {
@@ -168,6 +188,28 @@ func (r *receiver) encoder(ctx context.Context, cfg config, input ...string) *ex
 	return command(ctx, cfg.FFmpeg, args...)
 }
 
+// switchRate tells wvrx-iq to change rate for the mode wvrx-live wants, if the bus's USB budget allows 40 MS/s.
+// Called with r.mu held.
+func (r *receiver) switchRate(want string) {
+	if r.stdin == nil {
+		return
+	}
+	if want == "digital" && !r.usb.take(r) {
+		r.note = "Digital video found; this USB bus has no room for another 40 MS/s stream"
+		return
+	}
+	if want != "digital" {
+		r.usb.give(r)
+	}
+	r.note = ""
+	if _, err := fmt.Fprintf(r.stdin, "mode %s\n", want); err != nil {
+		log.Printf("%s: mode %s: %v", r.ID, want, err)
+		return
+	}
+	log.Printf("%s: mode %s", r.ID, want)
+	r.rate = want
+}
+
 // statusLines keeps the latest JSON object from a child's stderr; other lines go to the log.
 func (r *receiver) statusLines(rd io.Reader, which string) {
 	sc := bufio.NewScanner(rd)
@@ -182,6 +224,11 @@ func (r *receiver) statusLines(rd io.Reader, which string) {
 		switch {
 		case which == "wvrx-live":
 			r.live = m
+			if want, ok := m["want"].(string); ok && want != r.rate {
+				r.switchRate(want)
+			} else if want == "analog" {
+				r.note = ""
+			}
 		case m["ev"] == "status":
 			r.iq = m
 		case m["ev"] == "open" && m["ok"] == float64(0):
@@ -199,9 +246,12 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 	r.mu.Lock()
 	ch := r.channel
 	r.mu.Unlock()
-	iq := command(ctx, cfg.IQ, "--bus", strconv.Itoa(r.Bus), "--port", r.Port, "--freq", ch)
+	iq := command(ctx, cfg.IQ, append([]string{"--bus", strconv.Itoa(r.Bus), "--port", r.Port, "--freq", ch}, cfg.DigitalArgs...)...)
+	if cfg.Replay != nil {
+		iq = command(ctx, cfg.Replay[0], cfg.Replay[1:]...)
+	}
 	live := command(ctx, cfg.Live)
-	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv422p", "-s", fmt.Sprintf("%dx%d", videoWidth, videoHeight), "-framerate", "60000/1001", "-i", "pipe:0")
+	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", fmt.Sprintf("%dx%d", videoWidth, videoHeight), "-framerate", strconv.Itoa(videoRate), "-i", "pipe:0")
 
 	iqOut, liveIn, err := os.Pipe()
 	if err != nil {
@@ -235,12 +285,14 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 	r.mu.Lock()
 	r.stdin = ctl
 	r.err = ""
+	r.rate, r.note = "analog", ""
 	r.mu.Unlock()
 	r.setState("running", "")
 	defer func() {
 		r.mu.Lock()
-		r.stdin = nil
+		r.stdin, r.rate = nil, ""
 		r.mu.Unlock()
+		r.usb.give(r)
 	}()
 
 	// When any one exits, stop the rest.
@@ -277,7 +329,7 @@ func (r *receiver) runFake(ctx context.Context, cfg config) error {
 	r.mu.Unlock()
 	_, mhz, _ := channelMHz(ch)
 	label := fmt.Sprintf("%s  %s  %d MHz  (fake)", r.ID, ch, mhz)
-	src := fmt.Sprintf("testsrc2=size=%dx%d:rate=60000/1001,drawtext=text='%s':fontsize=36:fontcolor=white:box=1:boxcolor=black@0.6:x=24:y=24", videoWidth, videoHeight, label)
+	src := fmt.Sprintf("testsrc2=size=%dx%d:rate=%d,drawtext=text='%s':fontsize=36:fontcolor=white:box=1:boxcolor=black@0.6:x=24:y=24", videoWidth, videoHeight, videoRate, label)
 	enc := r.encoder(ctx, cfg, "-re", "-f", "lavfi", "-i", src)
 	enc.Stderr = os.Stderr
 	if err := enc.Start(); err != nil {

@@ -6,4 +6,5 @@ Current truth for the Rust digital video decoder (`decoder/src/digital`). Histor
 - `digital::stream::Decoder` acquires on 400 symbols, then tracks CP timing and carrier every 64 symbols; clock steps are applied at a frame's first data symbol. A frame waits for the next training run (its X symbol), up to 1,800 symbols.
 - 48 % of an M4 core streaming on capture 191225; see [2026-12-03-rust-decoders.md](../experiments/2026-12-03-rust-decoders.md).
 - `rake check` compares batch and stream against digitalrx on C5 captures.
+- Live: wvrx-live runs it when its detector finds digital video and the server has switched wvrx-iq to 40 MS/s (see [server.md](server.md)); pictures are scaled to 1280x720 at 16:9 (960x720p60 at 4:3). Replaying 191442 through the server: 720p60 at 50 to 53 frames a second, 0.8 to 0.9 of a core per stream with four streams running.
 - Not yet run on a live adapter: no digital video VTX on air so far.

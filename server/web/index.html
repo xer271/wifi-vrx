@@ -156,7 +156,9 @@ function draw(c, rx) {
   if (rx.live && rx.live.noise !== undefined) facts.push(`noise ${Number(rx.live.noise).toFixed(1)}`);
   if (rx.iq && rx.iq.gain !== undefined) facts.push(`gain ${rx.iq.gain} dB`);
   if (rx.iq && rx.iq.level !== undefined) facts.push(`level ${Math.round(rx.iq.level)}`);
+  if (rx.msps) facts.push(`${rx.msps} MS/s`);
   if (rx.bus) facts.push(`USB ${rx.bus}-${rx.port}`);
+  if (rx.note) facts.push(rx.note);
   if (rx.fake) facts.push('fake');
   if (why) facts.push(why);
   c.meta.textContent = facts.join(' · ');

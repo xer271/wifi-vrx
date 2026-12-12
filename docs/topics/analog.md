@@ -19,7 +19,7 @@ flowchart LR
   M --> S[sync lock, line count]
   S --> C[line comb: chroma and luma]
   C --> P[TNR, median deinterlace]
-  P -- yuv422p 720x480 per field --> F[ffplay]
+  P -- 1280x720 yuv420p, 60 fps, 4:3 pillarboxed --> F[ffplay]
 ```
 
 - AVIQ frames: a 40-byte header (`AVIQ`, version, flags with bit 0 for a dropped bank, generation, samples, seq, fs, shift_hz) and int16 I/Q.

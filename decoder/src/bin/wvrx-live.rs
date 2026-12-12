@@ -1,18 +1,35 @@
-//! Live analog video: an AVIQ stream (wvrx-iq, or wvrx-iq-replay) on stdin, raw yuv422p frames (one per field,
-//! deinterlaced) on stdout, a status line a second on stderr.
+//! Live video, analog or digital video: an AVIQ stream (wvrx-iq, or wvrx-iq-replay) on stdin, 1280x720 yuv420p frames at
+//! 60 a second on stdout, a status line a second on stderr.
 //!
-//!   wvrx-iq --freq 5800 | wvrx-live | ffplay -f rawvideo -pixel_format yuv422p -video_size 720x480 -framerate 59.94 -
+//! Analog decodes at 20 or 40 MS/s. While analog has no lock, a cyclic-prefix detector looks for digital video (it works
+//! at 20 MS/s too); on finding it, the status asks for 40 MS/s (`"want":"digital"`), which the server passes to
+//! wvrx-iq, and the digital video decoder takes over until its lock is lost.
+//!
+//!   wvrx-iq --freq 5800 | wvrx-live | ffplay -f rawvideo -pixel_format yuv420p -video_size 1280x720 -framerate 60 -
 
 use wvrx::analog::{
-    post::Post,
     demod::{Demod, Halfband},
+    post::Post,
     video::{self, NTSC, Standard},
 };
 use wvrx::aviq::read_frame;
+use wvrx::canvas::{self, Canvas};
+use wvrx::digital::{self, detect::cp_score};
 use num_complex::Complex32 as C32;
 use std::f64::consts::PI;
 use std::io::{IsTerminal, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// A detector block scoring this or more is digital video; analog captures never passed 3.4, noise sits near 2.5.
+const DIGITAL_SCORE: f32 = 4.5;
+/// Symbols per detector block: about 12 ms.
+const DETECT_SYMBOLS: f64 = 300.0;
+/// Seconds of signal at 40 MS/s for the digital video decoder to produce a frame before giving the channel back to analog.
+const DIGITAL_GRACE: f64 = 2.0;
+/// Seconds without a digital video frame before its lock counts as lost.
+const DIGITAL_LOST: f64 = 0.5;
+/// After digital video was asked for and never decoded, seconds before the detector may ask again.
+const DIGITAL_BACKOFF: f64 = 10.0;
 
 /// Mixes the requested frequency to 0 Hz: a rotating phasor, renormalised each block.
 struct Nco {
@@ -37,16 +54,20 @@ impl Nco {
     }
 }
 
-fn write_frame(out: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
-    out.write_all(data)?;
-    out.flush()
+struct Analog {
+    hb: Halfband,
+    dm: Demod,
+    dec: video::Decoder,
+    post: Post,
+    std: &'static Standard,
 }
 
-fn blank(std: &Standard) -> Vec<u8> {
-    let n = video::WIDTH * 2 * std.lines;
-    let mut b = vec![16u8; n];
-    b.resize(2 * n, 128);
-    b
+#[derive(Default)]
+struct Second {
+    fields: u32,
+    clicks: usize,
+    noise: f32,
+    digital_frames: u32,
 }
 
 fn main() {
@@ -57,19 +78,23 @@ fn main() {
     let stdout = std::io::stdout();
     let video_out = !stdout.is_terminal();
     let mut out = stdout.lock();
-    let (mut iq, mut raw, mut z, mut f, mut fields) = (vec![], vec![], vec![], vec![], vec![]);
-    let (mut hb, mut dm, mut dec) = (Halfband::new(), Demod::new(), video::Decoder::new());
+    let (mut iq, mut raw, mut z, mut f, mut fields, mut frames) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let mut an = Analog { hb: Halfband::new(), dm: Demod::new(), dec: video::Decoder::new(), post: Post::new(), std: &NTSC };
+    an.post.tnr = std::env::var("WVRX_TNR").map_or(true, |v| v != "0");
+    let mut digital: Option<digital::stream::Decoder> = None;
     let mut nco = Nco { hz: 0.0, fs: 20e6, rot: C32::new(1.0, 0.0) };
     // The adapter's own DC offset, about 12 counts: without a signal it outweighs the noise, and after the NCO it is
     // a steady tone the discriminator reads as a constant dark level instead of snow.
     let mut dc = C32::new(0.0, 0.0);
     let mut generation = None;
-    let mut std: &'static Standard = &NTSC;
-    let mut post = Post::new();
-    post.tnr = std::env::var("WVRX_TNR").map_or(true, |v| v != "0");
-    // Input time, in fields' worth, since the last field went out: past two, send a blank one to keep players going.
-    let (mut since_field, mut fields_s, mut drops) = (0.0f64, Second::default(), 0u64);
-    let mut cpu = std::time::Duration::ZERO;
+    let (mut analog_pic, mut digital_pic, mut scratch) = (Canvas::new(), Canvas::new(), vec![]);
+    // Signal time in seconds, which paces the output and the digital video timers.
+    let mut t = 0f64;
+    let mut next_out = 0f64;
+    let (mut want_digital, mut digital_asked, mut digital_last, mut backoff_until) = (false, 0f64, f64::NEG_INFINITY, 0f64);
+    let (mut det_buf, mut det_hits, mut score) = (Vec::<C32>::new(), 0u32, 0f32);
+    let (mut digital_mode, mut sec, mut drops) = ("", Second::default(), 0u64);
+    let mut cpu = Duration::ZERO;
     let mut next_status = Instant::now();
     loop {
         let h = match read_frame(&mut stdin, &mut iq, &mut raw) {
@@ -84,8 +109,10 @@ fn main() {
         if generation != Some(h.generation) {
             generation = Some(h.generation);
             // The video decoder carries on: its flywheel rides over the gap, so a retune shows snow, not black.
-            (hb, dm) = (Halfband::new(), Demod::new());
+            (an.hb, an.dm) = (Halfband::new(), Demod::new());
             nco = Nco { hz: h.shift_hz, fs: h.fs, rot: C32::new(1.0, 0.0) };
+            digital = None;
+            det_buf.clear();
         }
         drops += h.dropped() as u64;
         if !iq.is_empty() {
@@ -95,63 +122,117 @@ fn main() {
         }
         nco.hz = h.shift_hz;
         nco.mix(&mut iq);
-        let z: &[C32] = if h.fs > 30e6 {
-            z.clear();
-            hb.push(&iq, &mut z);
-            &z
-        } else {
-            &iq
-        };
-        f.clear();
-        dm.push(z, &mut f);
-        dec.push(&f, &mut fields);
-        cpu += t0.elapsed();
-        since_field += iq.len() as f64 / h.fs * std.field_rate();
-        for fl in fields.drain(..) {
-            std = fl.std;
-            since_field = 0.0;
-            fields_s.fields += 1;
-            fields_s.clicks += fl.clicks;
-            fields_s.noise = fl.noise;
-            let frame = post.frame(fl);
-            if video_out && write_frame(&mut out, &frame.data).is_err() {
-                return;
+        let dt = iq.len() as f64 / h.fs;
+        t += dt;
+        let digital_live = t - digital_last < DIGITAL_LOST;
+
+        if h.fs > 30e6 && want_digital {
+            let d = digital.get_or_insert_with(digital::stream::Decoder::new);
+            d.push(&iq, &mut frames);
+            for fr in frames.drain(..) {
+                digital_last = t;
+                digital_mode = fr.slots.mode.name;
+                sec.digital_frames += 1;
+                digital_pic.digital(&fr.picture, fr.slots.mode.wide, &mut scratch);
+            }
+            // Never decoded since asking, or lost for long enough: give the channel back to analog for a while.
+            let since = if digital_last > digital_asked { t - digital_last } else { t - digital_asked };
+            if since > DIGITAL_GRACE {
+                want_digital = false;
+                digital = None;
+                if digital_last < digital_asked {
+                    backoff_until = t + DIGITAL_BACKOFF;
+                }
             }
         }
-        if since_field > 2.0 {
-            since_field -= 1.0;
-            if video_out && write_frame(&mut out, &blank(std)).is_err() {
+
+        // Analog runs unless digital video is showing pictures.
+        if !(want_digital && digital_live) {
+            let z: &[C32] = if h.fs > 30e6 {
+                z.clear();
+                an.hb.push(&iq, &mut z);
+                &z
+            } else {
+                &iq
+            };
+            f.clear();
+            an.dm.push(z, &mut f);
+            an.dec.push(&f, &mut fields);
+            for fl in fields.drain(..) {
+                an.std = fl.std;
+                sec.fields += 1;
+                sec.clicks += fl.clicks;
+                sec.noise = fl.noise;
+                let frame = an.post.frame(fl);
+                analog_pic.analog(&frame.data, video::WIDTH, frame.height);
+            }
+            if an.dec.locked() {
+                want_digital = false;
+            }
+            // The detector looks while analog has no lock and the decoder isn't at 40 MS/s trying digital video. Two blocks
+            // in a row decide either way, so one noisy block doesn't flip the rate.
+            if !an.dec.locked() && !(want_digital && h.fs > 30e6) && t >= backoff_until {
+                det_buf.extend_from_slice(&iq);
+                let block = (DETECT_SYMBOLS * digital::consts::SYM as f64 * h.fs / digital::consts::FS) as usize;
+                if det_buf.len() >= block {
+                    score = cp_score(&det_buf[..block], h.fs);
+                    det_buf.clear();
+                    det_hits = if (score >= DIGITAL_SCORE) != want_digital { det_hits + 1 } else { 0 };
+                    if det_hits >= 2 {
+                        want_digital = !want_digital;
+                        digital_asked = t;
+                        det_hits = 0;
+                    }
+                }
+            } else {
+                det_buf.clear();
+                det_hits = 0;
+            }
+        }
+        cpu += t0.elapsed();
+
+        let mode = if want_digital && digital_live {
+            "digital"
+        } else if an.dec.locked() {
+            "analog"
+        } else {
+            "none"
+        };
+        while t >= next_out {
+            next_out += 1.0 / canvas::RATE;
+            let pic = if mode == "digital" { &digital_pic } else { &analog_pic };
+            if video_out && write_frame(&mut out, &pic.data).is_err() {
                 return;
             }
         }
         if Instant::now() >= next_status {
-            status(&dec, std, fields_s, drops, cpu);
-            fields_s = Second::default();
-            cpu = std::time::Duration::ZERO;
-            next_status += std::time::Duration::from_secs(1);
+            let want = if want_digital { "digital" } else { "analog" };
+            status(&an, mode, want, score, digital_mode, &sec, drops, cpu);
+            sec = Second::default();
+            cpu = Duration::ZERO;
+            next_status += Duration::from_secs(1);
         }
     }
-    status(&dec, std, fields_s, drops, cpu);
 }
 
-#[derive(Default)]
-struct Second {
-    fields: u32,
-    clicks: usize,
-    noise: f32,
+fn write_frame(out: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
+    out.write_all(data)?;
+    out.flush()
 }
 
-fn status(dec: &video::Decoder, std: &Standard, sec: Second, drops: u64, cpu: std::time::Duration) {
-    let s = &dec.stats;
+#[allow(clippy::too_many_arguments)]
+fn status(an: &Analog, mode: &str, want: &str, score: f32, digital_mode: &str, sec: &Second, drops: u64, cpu: Duration) {
+    let s = &an.dec.stats;
     eprintln!(
-        "{{\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"drops\":{drops},\"cpu\":{:.3}}}",
-        dec.locked(),
-        std.name,
+        "{{\"mode\":\"{mode}\",\"want\":\"{want}\",\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"digital_score\":{score:.2},\"digital_mode\":\"{digital_mode}\",\"digital_frames\":{},\"drops\":{drops},\"cpu\":{:.3}}}",
+        mode != "none",
+        an.std.name,
         sec.fields,
         sec.clicks,
         sec.noise,
         s.acquisitions,
         s.losses,
+        sec.digital_frames,
         cpu.as_secs_f64()
     );
 }

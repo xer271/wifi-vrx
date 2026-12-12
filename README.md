@@ -13,14 +13,14 @@ flowchart LR
   A1[Wi-Fi adapter] -- "bulk USB<br/>160 MB/s" --> IQ
   subgraph rx[one pipeline per adapter]
     IQ["wvrx-iq<br/>(GPL-2.0, wifi-sdr)<br/>tune, gain, I/Q out"]
-    LV["wvrx-live<br/>FM demod, sync,<br/>colour, TNR, deinterlace"]
+    LV["wvrx-live<br/>analog or digital video,<br/>detection, scaling"]
     FF["ffmpeg<br/>H.264 (VideoToolbox)"]
-    IQ -- "AVIQ frames<br/>(int16 I/Q, 20 MS/s)" --> LV
-    LV -- "720x480 yuv422p<br/>59.94 fps" --> FF
+    IQ -- "AVIQ frames<br/>(int16 I/Q, 20 or 40 MS/s)" --> LV
+    LV -- "1280x720 yuv420p<br/>60 fps" --> FF
   end
   FF -- "RTSP publish rxN" --> MTX[mediamtx]
   SRV["wvrx-server<br/>discovery, restarts,<br/>web page, JSON API"]
-  SRV -- "freq R4 (stdin)" --> IQ
+  SRV -- "freq R4, mode digital (stdin)" --> IQ
   IQ -. "status JSON (stderr)" .-> SRV
   LV -. "status JSON (stderr)" .-> SRV
   MTX -- "RTSP :8554" --> OBS[OBS]

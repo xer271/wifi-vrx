@@ -29,12 +29,23 @@ func main() {
 	rtmpPort := flag.Int("rtmp", 1935, "RTMP port (for FPV Trackside)")
 	webrtcPort := flag.Int("webrtc", 8889, "WebRTC (web player) port")
 	bitrate := flag.String("bitrate", "6M", "H.264 bitrate per receiver")
+	digitalOffset := flag.String("digital-offset", "0", "Digital video: MHz between the adapter's centre and the carrier, passed to wvrx-iq")
+	digitalLevel := flag.String("digital-level", "450,900", "Digital video: the I/Q level range wvrx-iq's gain control holds, LOW,HIGH")
+	digitalPerBus := flag.Int("digital-per-bus", 2, "most receivers on one USB bus at 40 MS/s for digital video at once")
+	replay := flag.String("replay", "", "with -fake: comma-separated captures that wvrx-iq-replay plays into the real decoder instead of a test pattern")
+	replayArgs := flag.String("replay-args", "--switch 8", "more wvrx-iq-replay flags, e.g. --switch 8 --snr 12 --cfo 30000")
+	replayBin := flag.String("replay-bin", "target/release/wvrx-iq-replay", "wvrx-iq-replay binary")
 	ts := flag.String("trackside", "", "FPV Trackside to follow, e.g. http://localhost:8080: receivers tune to the selected race's channels")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate}
+	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate,
+		DigitalArgs: []string{"--digital-offset", *digitalOffset, "--digital-level", *digitalLevel}}
+	if *replay != "" {
+		cfg.Replay = append(append([]string{*replayBin}, strings.Split(*replay, ",")...), "--half", "--loop")
+		cfg.Replay = append(cfg.Replay, strings.Fields(*replayArgs)...)
+	}
 	defaults := strings.Split(*channels, ",")
 	for _, ch := range defaults {
 		if _, _, err := channelMHz(ch); err != nil {
@@ -46,7 +57,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{cfg: cfg, defaults: defaults, rtspPort: *rtspPort, rtmpPort: *rtmpPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
+	s := &server{cfg: cfg, usb: newUSBBudget(*digitalPerBus), defaults: defaults, rtspPort: *rtspPort, rtmpPort: *rtmpPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
 	var wg sync.WaitGroup
 	if *ts != "" {
 		s.trackside = newTrackside(*ts)
@@ -54,7 +65,7 @@ func main() {
 	}
 	if *fake > 0 {
 		for range *fake {
-			s.add(ctx, &wg, 0, "", true)
+			s.add(ctx, &wg, 0, "", cfg.Replay == nil)
 		}
 	} else {
 		wg.Go(func() { s.discover(ctx, &wg) })
@@ -78,6 +89,7 @@ func main() {
 
 type server struct {
 	cfg                            config
+	usb                            *usbBudget
 	defaults                       []string
 	rtspPort, rtmpPort, webrtcPort int
 	trackside                      *trackside
@@ -93,6 +105,7 @@ func (s *server) add(ctx context.Context, wg *sync.WaitGroup, bus int, port stri
 	n := len(s.receivers)
 	ch := s.defaults[n%len(s.defaults)]
 	r := newReceiver(fmt.Sprintf("rx%d", n+1), bus, port, fake, ch)
+	r.usb = s.usb
 	s.receivers = append(s.receivers, r)
 	s.mu.Unlock()
 	wg.Go(func() { r.run(ctx, s.cfg) })

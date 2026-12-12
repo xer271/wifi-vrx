@@ -1,48 +1,92 @@
-//! A stand-in for wvrx-iq: plays a capture as an AVIQ stream at its real rate, for testing wvrx-live without an
-//! adapter. Each pass through a looped capture is a new generation, as a restarted stream would be. --half plays
-//! a 40 MS/s capture at 20 MS/s, as the adapter runs for analog; --seconds stops after that much signal.
+//! A stand-in for wvrx-iq: plays captures as an AVIQ stream at their real rate, for testing wvrx-live and the
+//! server without an adapter. Each pass through a looped capture is a new generation, as a restarted stream would be.
+//!
+//! Captures are 40 MS/s (--fs to say otherwise). --half starts at 20 MS/s, as the adapter runs for analog; like
+//! wvrx-iq, it takes `mode digital|analog` and `rate 20|40` on stdin, and ignores `freq`. --switch S plays the next
+//! capture every S seconds, as if the VTX changed. --snr DB adds noise and --cfo HZ a carrier offset, to imitate a
+//! weaker signal or another crystal. --seconds stops after that much signal.
 
 use wvrx::analog::demod::Halfband;
 use wvrx::aviq::{Header, write_frame};
-use std::io::Write;
+use num_complex::Complex32 as C32;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static HALF: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mut path = None;
-    let (mut fs, mut looped, mut fast, mut half, mut seconds) = (40e6, false, false, false, f64::INFINITY);
+    let mut paths = vec![];
+    let (mut fs, mut looped, mut fast, mut seconds) = (40e6, false, false, f64::INFINITY);
+    let (mut switch, mut snr, mut cfo) = (None::<f64>, None::<f32>, 0f64);
+    let num = |v: Option<String>, what: &str| -> f64 { v.and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{what}")) };
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--fs" => fs = args.next().and_then(|v| v.parse().ok()).expect("--fs HZ"),
+            "--fs" => fs = num(args.next(), "--fs HZ"),
             "--loop" => looped = true,
             "--fast" => fast = true,
-            "--half" => half = true,
-            "--seconds" => seconds = args.next().and_then(|v| v.parse().ok()).expect("--seconds S"),
-            _ => path = Some(PathBuf::from(a)),
+            "--half" => HALF.store(true, Ordering::Relaxed),
+            "--seconds" => seconds = num(args.next(), "--seconds S"),
+            "--switch" => switch = Some(num(args.next(), "--switch S")),
+            "--snr" => snr = Some(num(args.next(), "--snr DB") as f32),
+            "--cfo" => cfo = num(args.next(), "--cfo HZ"),
+            _ => paths.push(PathBuf::from(a)),
         }
     }
-    let Some(path) = path else {
-        eprintln!("usage: wvrx-iq-replay CAPTURE.cs16|.bin|.aviq [--fs HZ] [--half] [--loop] [--fast] [--seconds S]");
+    if paths.is_empty() {
+        eprintln!(
+            "usage: wvrx-iq-replay CAPTURE.cs16|.bin|.aviq... [--fs HZ] [--half] [--loop] [--switch S] [--snr DB] [--cfo HZ] [--fast] [--seconds S]"
+        );
         std::process::exit(2);
-    };
-    let mut raw = wvrx::iq::read(&path).unwrap_or_else(|e| {
-        eprintln!("{}: {e}", path.display());
-        std::process::exit(1);
-    });
-    if half {
-        let mut z = vec![];
-        Halfband::new().push(&raw, &mut z);
-        raw = z;
-        fs /= 2.0;
     }
+    let caps: Vec<Vec<C32>> = paths
+        .iter()
+        .map(|p| {
+            wvrx::iq::read(p).unwrap_or_else(|e| {
+                eprintln!("{}: {e}", p.display());
+                std::process::exit(1);
+            })
+        })
+        .collect();
+    std::thread::spawn(commands);
     let mut out = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
     let t0 = Instant::now();
-    let (mut sent, mut seq) = (0u64, 0u64);
-    for generation in 0.. {
-        for c in raw.chunks(8192) {
-            let h = Header { generation, seq, fs, ..Default::default() };
-            if write_frame(&mut out, &h, c).is_err() {
+    // Signal time at 40 MS/s samples, the clock for pacing and switching.
+    let (mut sent, mut seq, mut generation) = (0u64, 0u64, 0u32);
+    let mut cur = 0;
+    let mut half = HALF.load(Ordering::Relaxed);
+    let (mut hb, mut z) = (Halfband::new(), vec![]);
+    let mut noise = Noise::new(snr, &caps[0]);
+    let mut phase = 0f64;
+    let mut next_switch = switch.map(|s| (s * fs) as u64);
+    loop {
+        for c in caps[cur].chunks(8192) {
+            let h_now = HALF.load(Ordering::Relaxed);
+            if h_now != half {
+                half = h_now;
+                generation += 1;
+                hb = Halfband::new();
+            }
+            let mut x = c.to_vec();
+            noise.add(&mut x);
+            if cfo != 0.0 {
+                let w = 2.0 * std::f64::consts::PI * cfo / fs;
+                for v in &mut x {
+                    *v *= C32::new(phase.cos() as f32, phase.sin() as f32);
+                    phase = (phase + w) % (2.0 * std::f64::consts::PI);
+                }
+            }
+            let (data, rate) = if half {
+                z.clear();
+                hb.push(&x, &mut z);
+                (&z[..], fs / 2.0)
+            } else {
+                (&x[..], fs)
+            };
+            let h = Header { generation, seq, fs: rate, ..Default::default() };
+            if write_frame(&mut out, &h, data).is_err() {
                 return;
             }
             seq += 1;
@@ -58,9 +102,66 @@ fn main() {
                     std::thread::sleep(d);
                 }
             }
+            if next_switch.is_some_and(|n| sent >= n) {
+                next_switch = next_switch.map(|n| n + (switch.unwrap() * fs) as u64);
+                cur = (cur + 1) % caps.len();
+                noise = Noise::new(snr, &caps[cur]);
+                generation += 1;
+                break;
+            }
         }
-        if !looped {
+        generation += 1;
+        if !looped && switch.is_none() && cur + 1 == caps.len() {
             break;
         }
+        if switch.is_none() {
+            cur = (cur + 1) % caps.len();
+        }
+    }
+}
+
+/// wvrx-iq's stdin commands that change what a replay sends: the rate. Others are accepted and ignored.
+fn commands() {
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { return };
+        let mut w = line.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("mode"), Some("digital")) | (Some("rate"), Some("40")) => HALF.store(false, Ordering::Relaxed),
+            (Some("mode"), Some("analog")) | (Some("rate"), Some("20")) => HALF.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+}
+
+/// Gaussian noise at a fixed power below the capture's own.
+struct Noise {
+    sd: f32,
+    seed: u64,
+}
+
+impl Noise {
+    fn new(snr: Option<f32>, cap: &[C32]) -> Self {
+        let sd = snr.map_or(0.0, |db| {
+            let p = cap.iter().map(|v| v.norm_sqr()).sum::<f32>() / cap.len() as f32;
+            (p / 10f32.powf(db / 10.0) / 2.0).sqrt()
+        });
+        Noise { sd, seed: 0x9e3779b97f4a7c15 }
+    }
+
+    fn add(&mut self, x: &mut [C32]) {
+        if self.sd == 0.0 {
+            return;
+        }
+        for v in x {
+            let (a, b) = (self.uniform(), self.uniform());
+            let r = (-2.0 * a.ln()).sqrt() as f32 * self.sd;
+            let t = (2.0 * std::f64::consts::PI * b) as f32;
+            *v += C32::new(r * t.cos(), r * t.sin());
+        }
+    }
+
+    fn uniform(&mut self) -> f64 {
+        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.seed >> 11) as f64 / (1u64 << 53) as f64).max(1e-12)
     }
 }

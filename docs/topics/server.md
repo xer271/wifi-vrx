@@ -12,7 +12,7 @@ rake server
 rake server FAKE=2
 ```
 
-The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers with made-up status and touches no adapter; use it for web UI work. `ARGS` passes flags, for example `ARGS='-channels R1,R3,R6,R8 -bitrate 8M'`; `target/wvrx-server -h` lists them.
+The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers with made-up status and touches no adapter; use it for web UI work. `ARGS='-replay A.bin,B.bin'` with `FAKE=N` instead plays captures through the real decoder with wvrx-iq-replay, switching capture every 8 s (`-replay-args '--switch 8 --snr 12 --cfo 30000'` changes that and adds noise and a carrier offset), which exercises digital video detection and rate switching without an adapter. `ARGS` passes flags, for example `ARGS='-channels R1,R3,R6,R8 -bitrate 8M'`; `target/wvrx-server -h` lists them.
 
 - Web page: http://localhost:8090 (FPV Trackside's own web server has 8080), one card per receiver with its live feed, band and channel buttons, lock state, noise, gain, and RTSP and RTMP addresses with copy buttons.
 - RTSP: `rtsp://<mac>:8554/rx1`, `rx2`, ... for OBS (Media Source, untick "Local File"). TCP only.
@@ -27,7 +27,7 @@ The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers wit
 - It retunes only when the race, its channels or the set of receivers changes, so a channel picked by hand stays until then.
 - A channel is matched by FPV Trackside's label when it agrees with the frequency, else by frequency. One outside our band table (DJI, for example) is skipped and logged.
 - With more channels than receivers, the extra channels go untuned and the log says so.
-- The web page header shows the race and its channels, or FPV Trackside's error.
+- A thin strip above the cards shows the race and its channels, or FPV Trackside's error; without `-trackside` there is none.
 
 ## RotorHazard
 
@@ -40,7 +40,13 @@ The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers wit
 
 ## Pipeline
 
-Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_videotoolbox, baseline, no B-frames, 2 s GOP, 6 Mb/s) publishing to `rtsp://127.0.0.1:8554/rxN`. A retune is `freq CH` on wvrx-iq's stdin, with no restart. When any process exits, the others are stopped and the pipeline restarts after 1 s, doubling to 10 s; a run over 10 s resets the pause.
+Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_videotoolbox, baseline, no B-frames, 2 s GOP, 6 Mb/s) publishing to `rtsp://127.0.0.1:8554/rxN`. A retune is `freq CH` on wvrx-iq's stdin, with no restart.
+
+wvrx-live always writes 1280x720 yuv420p at 60 fps, analog (pillarboxed at 4:3) or digital video, so ffmpeg and the streams never restart when the mode changes. Its status says which mode it wants; when that changes, the server sends wvrx-iq `mode digital` (40 MS/s, centre offset `-digital-offset`, default 0 MHz, gain control holding `-digital-level`, default 450,900) or `mode analog` (20 MS/s, the analog rules). Both digital video settings are flags so they can be tuned on the Wi-Fi adapter once a VTX is on air, e.g. `rake server ARGS='-digital-offset 2 -digital-level 300,600'`.
+
+- Detection: while analog has no lock, wvrx-live scores the cyclic-prefix correlation of each 12 ms block (works at 20 MS/s); two blocks at 4.5 or more ask for digital video, two below ask back. See [2026-12-12-digital-detect.md](../experiments/2026-12-12-digital-detect.md).
+- At 40 MS/s, if no digital video frame comes within 2 s (or frames stop for 2 s), it asks for analog again and holds off detection for 10 s; an analog lock also ends digital video.
+- USB budget: at most `-digital-per-bus` receivers (default 2) on one USB bus run at 40 MS/s at once. Another that finds digital video stays at 20 MS/s, shows no picture, and its card says the bus has no room. When any process exits, the others are stopped and the pipeline restarts after 1 s, doubling to 10 s; a run over 10 s resets the pause.
 
 ## Adapters
 
@@ -51,7 +57,7 @@ The USB 3 request runs in a fresh exec'd wvrx-iq, because macOS aborts a forked 
 ## API
 
 - `GET /api/channels`: the bands and their eight frequencies in MHz.
-- `GET /api/receivers`: every receiver, with channel, MHz, state (`starting`, `running`, `restarting`, `stopped`), mode (`analog` or `digital` while locked, else `none`; fakes report `digital` on even receivers and no lock on L band), the latest wvrx-iq and wvrx-live status objects, its RTSP, RTMP and WebRTC URLs, and the stream's width and height (the page sizes each video to them).
+- `GET /api/receivers`: every receiver, with channel, MHz, state (`starting`, `running`, `restarting`, `stopped`), mode (`analog` or `digital` while showing a picture, else `none`, from wvrx-live; fakes report `digital` on even receivers and no lock on L band), `msps` (20 or 40), a `note` such as a full USB budget, the latest wvrx-iq and wvrx-live status objects, its RTSP, RTMP and WebRTC URLs, and the stream's width and height (the page sizes each video to them).
 - `GET /api/receivers/{id}`: one receiver.
 - `PUT /api/receivers/{id}/channel` with `{"channel":"R4"}`: retune, by channel name as in [analog.md](analog.md) or by frequency in MHz (`"5769"`) when it is in the band table.
 - `GET /api/trackside`: the FPV Trackside being followed, the selected race, its channels and the last error; 404 without `-trackside`.
@@ -66,4 +72,5 @@ The mediamtx WebRTC player freezes on its last frame when a stream is republishe
 
 - One black frame at stream start.
 - Channel choices are not persisted across server restarts.
-- Digital video (40 MS/s) and hub bandwidth budgeting are not handled yet.
+- Digital video has run only on C5 captures replayed through the live path; the Wi-Fi adapter's centre offset, gain level and decode quality wait for a VTX on air.
+- Digital video costs about 0.8 to 0.9 of a core per stream live, analog about 0.4 (replay, four at once).

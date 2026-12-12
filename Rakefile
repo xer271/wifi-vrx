@@ -47,7 +47,7 @@ task server: [SERVER, :build, :iq] do
   sh "#{SERVER} #{fake} #{trackside} #{ENV['ARGS']}"
 end
 
-FFPLAY = %w[ffplay -loglevel warning -f rawvideo -pixel_format yuv422p -video_size 720x480 -framerate 59.94 -i -].freeze
+FFPLAY = %w[ffplay -loglevel warning -f rawvideo -pixel_format yuv420p -video_size 1280x720 -framerate 60 -i -].freeze
 
 desc "Watch analog live: rake live[R4] (a channel, or MHz; ARGS='--gain 40' etc. go to wvrx-iq)"
 task :live, [:channel] => %i[build iq] do |_, a|
