@@ -3,7 +3,7 @@
 //! vertical sync, and sample the active picture.
 
 use super::chroma::{self, Chroma};
-use super::demod::{FS, kaiser_sinc};
+use super::demod::{DECIM, FS, kaiser_sinc};
 use num_complex::Complex32 as C32;
 
 #[derive(Debug, PartialEq)]
@@ -143,7 +143,7 @@ impl Lock {
             chroma: std.fsc.map(Chroma::new),
             yh: match std.fsc {
                 Some(fsc) => chroma::luma_filter(fsc),
-                None => kaiser_sinc(25, 3.0e6 / FS, 5.0),
+                None => kaiser_sinc(24 / DECIM | 1, 3.0e6 / FS, 5.0),
             },
             prev_uv: vec![],
             prev_seg: (vec![], 0.0),
@@ -169,15 +169,20 @@ pub struct Decoder {
     pub stats: Stats,
 }
 
+const US: f64 = FS / 1e6;
 /// Samples the standard is detected on (8 ms).
-const ACQ: usize = 160_000;
+const ACQ: usize = (8000.0 * US) as usize;
 /// Edge search window around the predicted edge, in samples (1.5 µs).
-const WIN: usize = 30;
+const WIN: usize = (1.5 * US) as usize;
+/// An hsync's width, in samples (3.5 to 6 µs).
+const HSYNC: std::ops::RangeInclusive<usize> = (3.5 * US) as usize..=(6.0 * US) as usize;
+/// An edge must stay low for 80 % of this (1 µs).
+const LOW_RUN: usize = US as usize;
 const LOST_AFTER: u32 = 40;
 /// Misses after which the edge is looked for across the whole line, not just near where it should be.
 const WIDE_AFTER: u32 = 3;
-/// A jump between samples, as a fraction of black to white, that only an FM click makes.
-const CLICK: f32 = 0.5;
+/// A jump between samples, as a fraction of black to white, that only an FM click makes (0.5 at 20 MS/s).
+const CLICK: f32 = 0.5 * DECIM as f32;
 
 fn catmull_rom(v: &[f32], t: f64) -> f32 {
     let i = t.floor() as usize;
@@ -241,7 +246,7 @@ impl Decoder {
                     while j < w.len() && sign * w[j] < thr {
                         j += 1;
                     }
-                    if (70..=120).contains(&(j - i)) {
+                    if HSYNC.contains(&(j - i)) {
                         edges.push(i);
                     }
                     i = j;
@@ -249,9 +254,9 @@ impl Decoder {
                 i += 1;
             }
             for std in [&NTSC, &PAL] {
-                let hits = edges.windows(2).filter(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 6.0).count();
+                let hits = edges.windows(2).filter(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 0.3 * US).count();
                 if hits > best.map_or(0, |b| b.0) {
-                    let first = edges.windows(2).find(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 6.0);
+                    let first = edges.windows(2).find(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 0.3 * US);
                     best = Some((hits, sign, std, tip, blank, first.unwrap()[0]));
                 }
             }
@@ -304,7 +309,7 @@ impl Decoder {
             for i in (lo + 1..lo + 2 * WIN).filter(|_| l.measured) {
                 if s * v[i - 1] >= mid
                     && s * v[i] < mid
-                    && (i..i + 20).filter(|&k| s * v[k] < mid).count() >= 16
+                    && (i..i + LOW_RUN).filter(|&k| s * v[k] < mid).count() >= LOW_RUN * 4 / 5
                     && (!strict || pulse_width(v, s, mid, i).is_some())
                 {
                     let (a, b) = (s * v[i - 1], s * v[i]);
@@ -316,7 +321,7 @@ impl Decoder {
                 Some(e) => {
                     let err = e - pred;
                     l.edge = pred + 0.3 * err;
-                    l.period = (l.period + 0.01 * err).clamp(std.line - 8.0, std.line + 8.0);
+                    l.period = (l.period + 0.01 * err).clamp(std.line - 0.4 * US, std.line + 0.4 * US);
                     if l.lost() {
                         self.stats.acquisitions += 1;
                     }
@@ -484,15 +489,15 @@ impl Decoder {
 
 /// The width of the low pulse starting at v[i], if it is an hsync's (3.5 to 6 µs).
 fn pulse_width(v: &[f32], s: f32, mid: f32, i: usize) -> Option<usize> {
-    let end = (i + 121).min(v.len());
+    let end = (i + HSYNC.end() + 1).min(v.len());
     let w = (i..end).find(|&k| s * v[k] >= mid).unwrap_or(end) - i;
-    (70..=120).contains(&w).then_some(w)
+    HSYNC.contains(&w).then_some(w)
 }
 
 /// The falling edge of an hsync-wide pulse within half a line of pred, the one nearest it.
 fn hsync_near(v: &[f32], s: f32, mid: f32, pred: f64, period: f64) -> Option<f64> {
     let lo = (pred - period / 2.0).max(1.0) as usize;
-    let hi = ((pred + period / 2.0) as usize).min(v.len().saturating_sub(121));
+    let hi = ((pred + period / 2.0) as usize).min(v.len().saturating_sub(HSYNC.end() + 1));
     let mut best: Option<f64> = None;
     let mut i = lo;
     while i < hi {

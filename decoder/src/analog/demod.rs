@@ -4,7 +4,10 @@
 use num_complex::Complex32 as C32;
 use std::f64::consts::PI;
 
-pub const FS: f64 = 20e6;
+/// The discriminator runs on 20 MS/s; the video after its low-pass on every DECIM-th sample. 1 keeps 20 MS/s.
+const FS_IQ: f64 = 20e6;
+pub const DECIM: usize = 2;
+pub const FS: f64 = FS_IQ / DECIM as f64;
 const HB: usize = 23;
 const LP: usize = 25;
 /// Video stops at 4.2 MHz (NTSC) to 5 MHz (PAL); the sound carriers start at 6 MHz.
@@ -90,6 +93,9 @@ pub struct Demod {
     f: Vec<f32>,
     dr: Vec<f32>,
     di: Vec<f32>,
+    /// Samples since the last kept one, mod DECIM.
+    phase: usize,
+    ph: [Vec<f32>; DECIM],
 }
 
 impl Default for Demod {
@@ -101,16 +107,18 @@ impl Default for Demod {
 impl Demod {
     pub fn new() -> Self {
         Demod {
-            lp: kaiser_sinc(LP, LP_CUT / FS, 6.0),
+            lp: kaiser_sinc(LP, LP_CUT / FS_IQ, 6.0),
             dc: C32::new(0.0, 0.0),
             prev: C32::new(1.0, 0.0),
             f: vec![0.0; LP - 1],
             dr: vec![],
             di: vec![],
+            phase: 0,
+            ph: Default::default(),
         }
     }
 
-    /// Appends the discriminator output, in MHz, for 20 MS/s IQ.
+    /// Appends the discriminator output, in MHz, at FS, for 20 MS/s IQ.
     pub fn push(&mut self, z: &[C32], out: &mut Vec<f32>) {
         let n = z.len();
         if n == 0 {
@@ -134,27 +142,28 @@ impl Demod {
         self.prev = prev;
         let base = self.f.len();
         self.f.resize(base + n, 0.0);
-        let k = (FS / 1e6) as f32 / (2.0 * std::f32::consts::PI);
+        let k = (FS_IQ / 1e6) as f32 / (2.0 * std::f32::consts::PI);
         for ((o, &y), &x) in self.f[base..].iter_mut().zip(&self.di).zip(&self.dr) {
             *o = atan2(y, x) * k;
         }
-        // The low-pass eight outputs at a time, one tap across all eight per step.
-        let o0 = out.len();
-        out.resize(o0 + n, 0.0);
-        let (f, lp, dst) = (&self.f[..], &self.lp[..], &mut out[o0..]);
-        let full = n / 8 * 8;
-        for m in (0..full).step_by(8) {
-            let mut acc = [0f32; 8];
-            for (t, &c) in lp.iter().enumerate() {
-                let w = &f[m + t..m + t + 8];
-                for l in 0..8 {
-                    acc[l] = w[l].mul_add(c, acc[l]);
-                }
-            }
-            dst[m..m + 8].copy_from_slice(&acc);
+        // The low-pass at the kept samples only. With f split by phase, each tap reads a contiguous run of one phase
+        // across all outputs, so the inner loop vectorises.
+        let first = (DECIM - self.phase) % DECIM;
+        let nd = n.saturating_sub(first).div_ceil(DECIM);
+        self.phase = (self.phase + n) % DECIM;
+        for (p, ph) in self.ph.iter_mut().enumerate() {
+            ph.clear();
+            ph.extend(self.f.iter().skip(p).step_by(DECIM));
         }
-        for m in full..n {
-            dst[m] = lp.iter().zip(&f[m..m + LP]).map(|(c, x)| c * x).sum();
+        let o0 = out.len();
+        out.resize(o0 + nd, 0.0);
+        let dst = &mut out[o0..];
+        for (t, &c) in self.lp.iter().enumerate() {
+            let i = first + t;
+            let src = &self.ph[i % DECIM][i / DECIM..][..nd];
+            for (o, &x) in dst.iter_mut().zip(src) {
+                *o = x.mul_add(c, *o);
+            }
         }
         self.f.drain(..n);
     }
@@ -189,7 +198,7 @@ mod tests {
             hb.push(c, &mut z);
             d.push(&z, &mut out);
         }
-        assert!(out.len() > 19_000);
+        assert!(out.len() > 19_000 / DECIM);
         assert!(out[1000..].iter().all(|v| (v - 1.5).abs() < 1e-3), "{}", out[1000]);
     }
 }

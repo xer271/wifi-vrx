@@ -2,17 +2,17 @@
 //! cancels and chroma adds): demodulated against the subcarrier, then kept to about ±0.5 MHz for the picture, since
 //! FM noise rises with frequency, and to ±1.3 MHz re-modulated for taking chroma out of luma.
 
-use super::demod::{FS, kaiser_sinc};
+use super::demod::{DECIM, FS, kaiser_sinc};
 use num_complex::Complex32 as C32;
 use std::f64::consts::PI;
 
-/// Chroma is computed every DEC samples (5 MS/s).
-pub const DEC: usize = 4;
-const TAPS: usize = 65;
+/// Chroma is computed every DEC samples (5 MS/s). Filter lengths keep their span in time at any FS.
+pub const DEC: usize = 4 / DECIM;
+const TAPS: usize = 64 / DECIM | 1;
 pub const DELAY: usize = TAPS / 2;
-const WTAPS: usize = 33;
+const WTAPS: usize = 32 / DECIM | 1;
 const WDELAY: usize = WTAPS / 2;
-const YTAPS: usize = 25;
+const YTAPS: usize = 24 / DECIM | 1;
 
 pub struct Chroma {
     fsc: f64,
