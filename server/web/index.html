@@ -9,9 +9,7 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body { margin: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  header { display: flex; align-items: baseline; gap: 12px; padding: 6px 14px; border-bottom: 1px solid var(--line); }
-  header h1 { margin: 0; font-size: 15px; font-weight: 600; }
-  header span { color: var(--muted); font-size: 12px; }
+  #strip { padding: 3px 10px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   main { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr)); grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr)); gap: 8px; padding: 8px; }
   .rx { display: flex; flex-direction: column; min-height: 0; background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .top { display: flex; align-items: center; gap: 8px; padding: 4px 8px; white-space: nowrap; }
@@ -33,7 +31,7 @@
   button { padding: 0; border: 1px solid var(--line); border-radius: 5px; background: transparent; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
   button:hover { border-color: var(--accent); }
   button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .tune button { flex: 1; min-height: 0; line-height: 1.1; }
+  .tune button { flex: 1; min-height: 0; max-height: 56px; line-height: 1.1; }
   button small { display: block; font-weight: 400; font-size: 10px; color: var(--muted); }
   button.on small { color: #dbe9ff; }
   .copy { padding: 1px 6px; font-size: 11px; font-weight: 400; color: var(--muted); }
@@ -46,13 +44,20 @@
 </style>
 </head>
 <body>
-<header><h1>wifi-vrx</h1><span id="summary"></span><span id="trackside"></span></header>
+<div id="strip" hidden></div>
 <main id="grid"><div class="empty">Looking for receivers…</div></main>
 <script>
 const grid = document.getElementById('grid');
 const cards = new Map();
 let bands = [];
 const pending = new Map();
+const strip = document.getElementById('strip');
+
+function setStrip(text) {
+  strip.textContent = text;
+  strip.title = text;
+  strip.hidden = !text;
+}
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -172,11 +177,10 @@ async function refresh() {
   try {
     list = await (await fetch('/api/receivers')).json();
   } catch {
-    document.getElementById('summary').textContent = 'server unreachable';
+    setStrip('Server unreachable');
     return;
   }
-  document.getElementById('summary').textContent = `${list.length} receiver${list.length === 1 ? '' : 's'}`;
-  tracksideStatus();
+  tracksideStatus().then(setStrip, () => {});
   if (list.length && !cards.size) grid.innerHTML = '';
   // 1 or 2 receivers side by side, 3 or 4 in a 2x2 grid.
   const cols = Math.min(2, Math.max(1, list.length));
@@ -194,13 +198,13 @@ async function refresh() {
 }
 
 async function tracksideStatus() {
+  // 404 means the server isn't following FPV Trackside, so the strip stays hidden.
   const res = await fetch('/api/trackside');
-  const t = res.ok ? await res.json() : null;
-  let text = '';
-  if (t && t.error) text = `FPV Trackside: ${t.error}`;
-  else if (t && t.race) text = `FPV Trackside: ${t.race} (${(t.channels || []).join(' ')})`;
-  else if (t) text = 'FPV Trackside: no race selected';
-  document.getElementById('trackside').textContent = text;
+  if (!res.ok) return '';
+  const t = await res.json();
+  if (t.error) return `FPV Trackside: ${t.error}`;
+  if (t.race) return `FPV Trackside: ${t.race} (${(t.channels || []).join(' ')})`;
+  return 'FPV Trackside: no race selected';
 }
 
 (async () => {
