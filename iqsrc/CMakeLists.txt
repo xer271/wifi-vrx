@@ -10,15 +10,20 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 include(FetchContent)
+set(WIFISDR_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/../patches/wifi-sdr-macos.patch)
 FetchContent_Declare(wifisdr
   GIT_REPOSITORY https://github.com/snokvist/wifi-sdr
   GIT_TAG 66a78e56543633569caea665556f9d2d2685b482
   GIT_SUBMODULES external/devourer
-  # recording.cpp's flush-behind is Linux-only; wvrx-iq never records
-  PATCH_COMMAND sh -c "git apply --reverse --check ${CMAKE_CURRENT_SOURCE_DIR}/../patches/wifi-sdr-macos.patch 2>/dev/null || git apply ${CMAKE_CURRENT_SOURCE_DIR}/../patches/wifi-sdr-macos.patch")
+)
 FetchContent_GetProperties(wifisdr)
 if(NOT wifisdr_POPULATED)
   FetchContent_Populate(wifisdr)
+  # Patched on every configure from a clean checkout, so a changed patch replaces the old one rather than
+  # failing to apply over it. FetchContent's PATCH_COMMAND runs only once per checkout.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${WIFISDR_PATCH})
+  execute_process(COMMAND git checkout -- . WORKING_DIRECTORY ${wifisdr_SOURCE_DIR} COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND git apply ${WIFISDR_PATCH} WORKING_DIRECTORY ${wifisdr_SOURCE_DIR} COMMAND_ERROR_IS_FATAL ANY)
   add_subdirectory(${wifisdr_SOURCE_DIR} ${wifisdr_BINARY_DIR} EXCLUDE_FROM_ALL)
 endif()
 
