@@ -40,7 +40,7 @@ The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers wit
 
 ## Pipeline
 
-Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_videotoolbox, baseline, no B-frames, 2 s GOP, 6 Mb/s) publishing to `rtsp://127.0.0.1:8554/rxN`. A retune is `freq CH` on wvrx-iq's stdin, with no restart.
+Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_videotoolbox with low-latency rate control, baseline, no B-frames, 1 s GOP, 6 Mb/s; 30 ms from wvrx-live's output to the browser, [2026-12-12-encoder-latency.md](../experiments/2026-12-12-encoder-latency.md)) publishing to `rtsp://127.0.0.1:8554/rxN`. A retune is `freq CH` on wvrx-iq's stdin, with no restart.
 
 `-qos` (default `interactive`) sets the macOS QoS class of wvrx-iq and wvrx-live (`default`, `utility` and `background` also work): four analog streams keep up only on performance cores ([2026-12-12-qos-live.md](../experiments/2026-12-12-qos-live.md)).
 

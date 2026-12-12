@@ -185,7 +185,7 @@ func (r *receiver) encoder(ctx context.Context, cfg config, input ...string) *ex
 	args := append([]string{"-hide_banner", "-loglevel", "error", "-nostdin"}, input...)
 	args = append(args,
 		"-vf", "format=nv12",
-		"-c:v", "h264_videotoolbox", "-realtime", "1", "-profile:v", "baseline", "-b:v", cfg.Bitrate, "-g", "60", "-bf", "0",
+		"-c:v", "h264_videotoolbox", "-realtime", "1", "-prio_speed", "1", "-flags", "+low_delay", "-profile:v", "baseline", "-b:v", cfg.Bitrate, "-g", "60", "-bf", "0",
 		"-f", "rtsp", "-rtsp_transport", "tcp", fmt.Sprintf("rtsp://127.0.0.1:%d/%s", cfg.RTSPPort, r.ID))
 	return command(ctx, cfg.FFmpeg, args...)
 }
