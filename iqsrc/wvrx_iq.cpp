@@ -2,13 +2,15 @@
 // wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
 //
 //   wvrx-iq --freq R4|5800 [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S]
+//           [--digital-offset MHZ] [--digital-level LOW,HIGH]
 //   wvrx-iq --list
 //
 // stdout: frames of a 40-byte header (AVIQ, u16 version 1, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
 // f64 shift_hz; little-endian) and then the samples as int16 I, Q (the 12-bit values, unscaled). flags bit 0: a
 // bank was dropped before this one. shift_hz: the requested frequency less the hardware centre, which the
 // consumer mixes to 0 Hz. gen changes when the stream restarts (reset any lock).
-// stdin, one command a line: "freq MHZ", "gain DB", "agc", "auto" (host gain control, the default), "rate 20|40". stderr: a JSON status line a second.
+// stdin, one command a line: "freq MHZ", "gain DB", "agc", "auto" (host gain control, the default), "rate 20|40",
+// "mode digital" (40 MS/s, the digital video centre offset and level) or "mode analog" (back). stderr: a JSON status line a second.
 //
 // The sink runs on libusb's event thread and only copies; unpacking and writing happen on the main thread.
 #include <algorithm>
@@ -120,6 +122,12 @@ double carrier_of(const char *v) {
 // past an I/Q magnitude of about 1100 the front end compresses and the picture fills with colour noise.
 std::atomic<bool> level_auto{true};
 constexpr double kLevelLow = 450, kLevelHigh = 900, kLevelFar = 1000;
+std::atomic<double> level_low{kLevelLow}, level_high{kLevelHigh};
+
+// Digital video's settings, to tune on the Wi-Fi adapter once a VTX is on air: the centre's offset from the carrier (the 23.4 MHz
+// signal fills most of 40 MS/s, so the analog rule's +10 MHz would push one edge to the filter skirt) and the level
+// host gain control holds.
+double digital_offset = 0, digital_low = kLevelLow, digital_high = kLevelHigh;
 
 // The receiver notches its own centre (DC), and FM video crossing it bands at whatever brightness sits there; so
 // at 40 MS/s the centre goes this far above the carrier, and wvrx-live mixes the carrier back down.
@@ -157,6 +165,10 @@ void control(Receiver &rx) {
       s.agc = false, level_auto = true;
     else if (c == "rate" && n == 2)
       s.rate_sel = rate_sel_of(v);
+    else if (c == "mode" && std::string(arg) == "digital")
+      s.rate_sel = 1, offset_req = digital_offset, level_low = digital_low, level_high = digital_high;
+    else if (c == "mode" && std::string(arg) == "analog")
+      s.rate_sel = 2, offset_req = NAN, level_low = kLevelLow, level_high = kLevelHigh;
     else {
       std::fprintf(stderr, "{\"ev\":\"error\",\"error\":\"unknown command\"}\n");
       continue;
@@ -288,6 +300,8 @@ int main(int argc, char **argv) {
     const char *v = i + 1 < argc ? argv[i + 1] : "";
     if (k == "--freq" && !std::isnan(carrier_of(v))) carrier = carrier_of(v), i++;
     else if (k == "--offset") offset_req = mhz_or_hz(v), i++;
+    else if (k == "--digital-offset") digital_offset = mhz_or_hz(v), i++;
+    else if (k == "--digital-level" && std::sscanf(v, "%lf,%lf", &digital_low, &digital_high) == 2) i++;
     else if (k == "--rate") set.rate_sel = rate_sel_of(std::strtod(v, nullptr)), i++;
     else if (k == "--gain") set.gain_db = std::strtod(v, nullptr), level_auto = false, i++;
     else if (k == "--agc") set.agc = true, level_auto = false;
@@ -302,7 +316,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     else {
-      std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] "
+      std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--digital-offset MHZ] [--digital-level LOW,HIGH] "
                            "[--seconds S] | --usb3 [--bus N --port P] | --list\n");
       return 2;
     }
@@ -396,7 +410,8 @@ int main(int argc, char **argv) {
       power = 0;
       power_n = 0;
       RxSettings g = rx.settings();
-      const double step = level > kLevelFar ? -6 : level > kLevelHigh ? -2 : level < kLevelLow ? 2 : 0;
+      const double hi = level_high.load();
+      const double step = level > hi + (kLevelFar - kLevelHigh) ? -6 : level > hi ? -2 : level < level_low.load() ? 2 : 0;
       const double to = std::clamp(g.gain_db + step, 0.0, caps.gain_max);
       if (level_auto && !g.agc && to != g.gain_db) {
         g.gain_db = to;
