@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
 //
-//   wvrx-iq --freq R4|5800 [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S]
+//   wvrx-iq --freq R4|5800 [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S] [--max-backlog MS]
 //           [--digital-offset MHZ] [--digital-level LOW,HIGH]
 //   wvrx-iq --list
 //
@@ -312,6 +312,8 @@ int main(int argc, char **argv) {
   std::string port;
   bool path_b = false;
   double seconds = 0;
+  // Signal older than this when it reaches the front of the ring is skipped: live video, not a recording.
+  double max_backlog = 0.1;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
     const char *v = i + 1 < argc ? argv[i + 1] : "";
@@ -326,6 +328,7 @@ int main(int argc, char **argv) {
     else if (k == "--bus") bus = std::atoi(v), i++;
     else if (k == "--port") port = v, i++;
     else if (k == "--seconds") seconds = std::strtod(v, nullptr), i++;
+    else if (k == "--max-backlog") max_backlog = std::strtod(v, nullptr) / 1e3, i++;
     else if (k == "--usb3") usb3_only = true;
     else if (k == "--list") {
       for (const auto &a : adapters())
@@ -334,7 +337,7 @@ int main(int argc, char **argv) {
     }
     else {
       std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--digital-offset MHZ] [--digital-level LOW,HIGH] "
-                           "[--seconds S] | --usb3 [--bus N --port P] | --list\n");
+                           "[--seconds S] [--max-backlog MS] | --usb3 [--bus N --port P] | --list\n");
       return 2;
     }
   }
@@ -391,6 +394,7 @@ int main(int argc, char **argv) {
   double power = 0, level = 0;
   // The most signal waiting in the ring over the last second: latency added when wvrx-live falls behind.
   double backlog_max = 0;
+  bool skip_pending = false;
   size_t power_n = 0;
   for (;;) {
     const auto now = std::chrono::steady_clock::now();
@@ -417,8 +421,15 @@ int main(int argc, char **argv) {
     }
     const Slot &s = ring[t % kRing];
     const size_t words = s.bytes / 8;
-    if (s.meta.fs > 0)
-      backlog_max = std::max(backlog_max, double(head.load(std::memory_order_acquire) - t) * words / s.meta.fs);
+    const uint64_t queued = head.load(std::memory_order_acquire) - t;
+    const double backlog = s.meta.fs > 0 ? double(queued) * words / s.meta.fs : 0;
+    backlog_max = std::max(backlog_max, backlog);
+    if (max_backlog > 0 && backlog > max_backlog) {
+      drops += queued - 1;
+      skip_pending = true;
+      tail.store(t + queued - 1, std::memory_order_release);
+      continue;
+    }
     for (size_t i = 0; i < words; i++) {
       uint64_t w;
       std::memcpy(&w, s.data + 8 * i, 8);
@@ -441,7 +452,8 @@ int main(int argc, char **argv) {
       }
     }
     Header h;
-    h.flags = s.dropped_before ? 1 : 0;
+    h.flags = s.dropped_before || skip_pending ? 1 : 0;
+    skip_pending = false;
     h.gen = s.meta.gen;
     h.samples = static_cast<uint32_t>(words);
     h.seq = s.meta.seq;
