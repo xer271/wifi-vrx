@@ -33,6 +33,7 @@ func main() {
 	digitalOffset := flag.String("digital-offset", "0", "Digital video: MHz between the adapter's centre and the carrier, passed to wvrx-iq")
 	digitalLevel := flag.String("digital-level", "450,900", "Digital video: the I/Q level range wvrx-iq's gain control holds, LOW,HIGH")
 	digitalPerBus := flag.Int("digital-per-bus", 1, "most receivers on one USB bus at 40 MS/s for digital video at once")
+	digitalRate := flag.String("digital-rate", "40", "Digital video: MS/s, 40 or 20 (no USB budget, but the outer carriers past ±10 MHz are lost)")
 	replay := flag.String("replay", "", "with -fake: comma-separated captures that wvrx-iq-replay plays into the real decoder instead of a test pattern")
 	replayArgs := flag.String("replay-args", "--switch 8", "more wvrx-iq-replay flags, e.g. --switch 8 --snr 12 --cfo 30000")
 	replayBin := flag.String("replay-bin", "target/release/wvrx-iq-replay", "wvrx-iq-replay binary")
@@ -42,9 +43,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate, QoS: *qos,
-		DigitalArgs: []string{"--digital-offset", *digitalOffset, "--digital-level", *digitalLevel}}
+		DigitalRate: *digitalRate, DigitalArgs: []string{"--digital-offset", *digitalOffset, "--digital-level", *digitalLevel, "--digital-rate", *digitalRate}}
 	if *replay != "" {
 		cfg.Replay = append(append([]string{*replayBin}, strings.Split(*replay, ",")...), "--half", "--loop")
+		cfg.Replay = append(cfg.Replay, "--digital-rate", *digitalRate)
 		cfg.Replay = append(cfg.Replay, strings.Fields(*replayArgs)...)
 	}
 	defaults := strings.Split(*channels, ",")
@@ -58,7 +60,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{cfg: cfg, usb: newUSBBudget(*digitalPerBus), defaults: defaults, rtspPort: *rtspPort, rtmpPort: *rtmpPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
+	usb := newUSBBudget(*digitalPerBus)
+	switch *digitalRate {
+	case "40":
+	case "20":
+		usb = nil
+	default:
+		log.Fatalf("-digital-rate %s: want 20 or 40", *digitalRate)
+	}
+	s := &server{cfg: cfg, usb: usb, defaults: defaults, rtspPort: *rtspPort, rtmpPort: *rtmpPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
 	var wg sync.WaitGroup
 	if *ts != "" {
 		s.trackside = newTrackside(*ts)

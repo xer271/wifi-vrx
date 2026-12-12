@@ -4,17 +4,20 @@
 //! Captures are 40 MS/s (--fs to say otherwise). --half starts at 20 MS/s, as the adapter runs for analog; like
 //! wvrx-iq, it takes `mode digital|analog` and `rate 20|40` on stdin, and ignores `freq`. --switch S plays the next
 //! capture every S seconds, as if the VTX changed. --snr DB adds noise and --cfo HZ a carrier offset, to imitate a
-//! weaker signal or another crystal. --seconds stops after that much signal.
+//! weaker signal or another crystal. --seconds stops after that much signal. --digital-rate 20 keeps `mode digital` at
+//! 20 MS/s; every mode command is a retune, a new generation.
 
 use wvrx::analog::demod::Halfband;
 use wvrx::aviq::{Header, write_frame};
 use num_complex::Complex32 as C32;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 static HALF: AtomicBool = AtomicBool::new(false);
+static DIGITAL20: AtomicBool = AtomicBool::new(false);
+static RETUNES: AtomicU32 = AtomicU32::new(0);
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -32,12 +35,13 @@ fn main() {
             "--switch" => switch = Some(num(args.next(), "--switch S")),
             "--snr" => snr = Some(num(args.next(), "--snr DB") as f32),
             "--cfo" => cfo = num(args.next(), "--cfo HZ"),
+            "--digital-rate" => DIGITAL20.store(num(args.next(), "--digital-rate 20|40") < 30.0, Ordering::Relaxed),
             _ => paths.push(PathBuf::from(a)),
         }
     }
     if paths.is_empty() {
         eprintln!(
-            "usage: wvrx-iq-replay CAPTURE.cs16|.bin|.aviq... [--fs HZ] [--half] [--loop] [--switch S] [--snr DB] [--cfo HZ] [--fast] [--seconds S]"
+            "usage: wvrx-iq-replay CAPTURE.cs16|.bin|.aviq... [--fs HZ] [--half] [--loop] [--switch S] [--snr DB] [--cfo HZ] [--digital-rate 20|40] [--fast] [--seconds S]"
         );
         std::process::exit(2);
     }
@@ -57,6 +61,7 @@ fn main() {
     let (mut sent, mut seq, mut generation) = (0u64, 0u64, 0u32);
     let mut cur = 0;
     let mut half = HALF.load(Ordering::Relaxed);
+    let mut retunes = 0;
     let (mut hb, mut z) = (Halfband::new(), vec![]);
     let mut noise = Noise::new(snr, &caps[0]);
     let mut phase = 0f64;
@@ -64,8 +69,9 @@ fn main() {
     loop {
         for c in caps[cur].chunks(8192) {
             let h_now = HALF.load(Ordering::Relaxed);
-            if h_now != half {
-                half = h_now;
+            let r_now = RETUNES.load(Ordering::Relaxed);
+            if h_now != half || r_now != retunes {
+                (half, retunes) = (h_now, r_now);
                 generation += 1;
                 hb = Halfband::new();
             }
@@ -126,8 +132,16 @@ fn commands() {
         let Ok(line) = line else { return };
         let mut w = line.split_whitespace();
         match (w.next(), w.next()) {
-            (Some("mode"), Some("digital")) | (Some("rate"), Some("40")) => HALF.store(false, Ordering::Relaxed),
-            (Some("mode"), Some("analog")) | (Some("rate"), Some("20")) => HALF.store(true, Ordering::Relaxed),
+            (Some("mode"), Some("digital")) => {
+                HALF.store(DIGITAL20.load(Ordering::Relaxed), Ordering::Relaxed);
+                RETUNES.fetch_add(1, Ordering::Relaxed);
+            }
+            (Some("mode"), Some("analog")) => {
+                HALF.store(true, Ordering::Relaxed);
+                RETUNES.fetch_add(1, Ordering::Relaxed);
+            }
+            (Some("rate"), Some("40")) => HALF.store(false, Ordering::Relaxed),
+            (Some("rate"), Some("20")) => HALF.store(true, Ordering::Relaxed),
             _ => {}
         }
     }

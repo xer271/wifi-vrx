@@ -106,6 +106,9 @@ fn main() {
     // a steady tone the discriminator reads as a constant dark level instead of snow.
     let mut dc = C32::new(0.0, 0.0);
     let mut generation = None;
+    // Digital video at 20 MS/s (WVRX_DIGITAL_RATE=20) keeps the rate, so the retune after asking is what says it's tuned.
+    let digital20 = std::env::var("WVRX_DIGITAL_RATE").is_ok_and(|v| v == "20");
+    let mut digital_tuned = false;
     let (mut analog_pic, mut digital_pic, mut scratch) = (Canvas::new(), Canvas::new(), vec![]);
     // Signal time in seconds, which paces the output and the digital video timers.
     let mut t = 0f64;
@@ -129,6 +132,7 @@ fn main() {
         let t0 = Instant::now();
         if generation != Some(h.generation) {
             generation = Some(h.generation);
+            digital_tuned = want_digital;
             // The video decoder carries on: its flywheel rides over the gap, so a retune shows snow, not black.
             (an.hb, an.dm) = (Halfband::new(), Demod::new());
             nco = Nco { hz: h.shift_hz, fs: h.fs, rot: C32::new(1.0, 0.0) };
@@ -145,9 +149,10 @@ fn main() {
         let dt = iq.len() as f64 / h.fs;
         t += dt;
         let digital_live = t - digital_last < DIGITAL_LOST;
+        let tuned = if digital20 { digital_tuned } else { h.fs > 30e6 };
 
-        if h.fs > 30e6 && want_digital {
-            let d = digital.get_or_insert_with(digital::stream::Decoder::new);
+        if tuned && want_digital {
+            let d = digital.get_or_insert_with(|| digital::stream::Decoder::at(h.fs));
             d.push(&iq, &mut frames);
             for fr in frames.drain(..) {
                 digital_last = t;
@@ -193,7 +198,7 @@ fn main() {
             }
             // The detector looks while analog has no lock and the decoder isn't at 40 MS/s trying digital video. Two blocks
             // in a row decide either way, so one noisy block doesn't flip the rate.
-            if !an.dec.locked() && !(want_digital && h.fs > 30e6) && t >= backoff_until {
+            if !an.dec.locked() && !(want_digital && tuned) && t >= backoff_until {
                 det_buf.extend_from_slice(&iq);
                 let block = (DETECT_SYMBOLS * digital::consts::SYM as f64 * h.fs / digital::consts::FS) as usize;
                 if det_buf.len() >= block {
@@ -203,6 +208,7 @@ fn main() {
                     if det_hits >= 2 {
                         want_digital = !want_digital;
                         digital_asked = t;
+                        digital_tuned = false;
                         det_hits = 0;
                     }
                 }
