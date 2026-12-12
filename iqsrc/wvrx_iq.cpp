@@ -389,6 +389,8 @@ int main(int argc, char **argv) {
   auto next_status = t0;
   std::vector<int16_t> out(kBank / 8 * 2);
   double power = 0, level = 0;
+  // The most signal waiting in the ring over the last second: latency added when wvrx-live falls behind.
+  double backlog_max = 0;
   size_t power_n = 0;
   for (;;) {
     const auto now = std::chrono::steady_clock::now();
@@ -398,10 +400,11 @@ int main(int argc, char **argv) {
       const RxStatus st = rx.status();
       std::fprintf(stderr,
                    "{\"ev\":\"status\",\"state\":\"%s\",\"banks\":%llu,\"drops\":%llu,\"restarts\":%llu,\"centre_hz\":%.0f,"
-                   "\"fs\":%.0f,\"gain\":%.1f,\"level\":%.0f,\"error\":\"%s\"}\n",
+                   "\"fs\":%.0f,\"gain\":%.1f,\"level\":%.0f,\"backlog_ms\":%.1f,\"error\":\"%s\"}\n",
                    rx_state_name(st.state), static_cast<unsigned long long>(st.banks),
                    static_cast<unsigned long long>(drops.load()), static_cast<unsigned long long>(st.restarts),
-                   st.centre_hz, st.fs, rx.settings().gain_db, level, st.error.c_str());
+                   st.centre_hz, st.fs, rx.settings().gain_db, level, backlog_max * 1e3, st.error.c_str());
+      backlog_max = 0;
       next_status += std::chrono::seconds(1);
       if (st.state == RxState::Lost || st.state == RxState::Error)
         break;
@@ -414,6 +417,8 @@ int main(int argc, char **argv) {
     }
     const Slot &s = ring[t % kRing];
     const size_t words = s.bytes / 8;
+    if (s.meta.fs > 0)
+      backlog_max = std::max(backlog_max, double(head.load(std::memory_order_acquire) - t) * words / s.meta.fs);
     for (size_t i = 0; i < words; i++) {
       uint64_t w;
       std::memcpy(&w, s.data + 8 * i, 8);

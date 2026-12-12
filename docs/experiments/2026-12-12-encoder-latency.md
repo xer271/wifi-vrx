@@ -41,3 +41,8 @@ Adopted: `-prio_speed 1 -flags +low_delay` on h264_videotoolbox (VideoToolbox's 
 ## Next
 
 Glass to glass with the bench camera filming the latency clock, to add the radio, USB and wvrx-live's own delay.
+
+## Follow-up: real analog through the whole server
+
+- With `WVRX_STAMP=1`, replaying the Wi-Fi adapter's own R8 recording through `wvrx-server -replay` (wvrx-iq-replay, wvrx-live, ffmpeg with the new flags, mediamtx), the browser sees wvrx-live's frames 34 to 35 ms median after they are written (p90 36 ms over 235 frames).
+- wvrx-live's `wait_ms` (picture ready to frame out, on the 60 fps tick): 3 to 9 ms. Writing each new picture at once and having ffmpeg stamp frames by arrival (`-use_wallclock_as_timestamps 1`, `-fps_mode passthrough`) took this to 0.2 ms, but raised the browser's share from 30 to 37 ms with the same test stream, so it gained nothing and is not adopted.

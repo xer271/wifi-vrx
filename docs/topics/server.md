@@ -44,6 +44,8 @@ Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_vi
 
 `-qos` (default `interactive`) sets the macOS QoS class of wvrx-iq and wvrx-live (`default`, `utility` and `background` also work): four analog streams keep up only on performance cores ([2026-12-12-qos-live.md](../experiments/2026-12-12-qos-live.md)).
 
+Latency probes: wvrx-iq's status has `backlog_ms`, the most signal waiting in its ring in the last second; wvrx-live's has `wait_ms`, the mean wait from a picture being ready to its frame going out (the 60 fps tick, 0 to 17 ms). `WVRX_STAMP=1 rake server` makes wvrx-live write the wall-clock milliseconds as 32 bars across the bottom 16 rows, which a script in the browser can read back from the WebRTC video.
+
 wvrx-live always writes 1280x720 yuv420p at 60 fps, analog (pillarboxed at 4:3) or digital video, so ffmpeg and the streams never restart when the mode changes. Its status says which mode it wants; when that changes, the server sends wvrx-iq `mode digital` (40 MS/s, centre offset `-digital-offset`, default 0 MHz, gain control holding `-digital-level`, default 450,900) or `mode analog` (20 MS/s, the analog rules). Both digital video settings are flags so they can be tuned on the Wi-Fi adapter once a VTX is on air, e.g. `rake server ARGS='-digital-offset 2 -digital-level 300,600'`.
 
 - Detection: while analog has no lock, wvrx-live scores the cyclic-prefix correlation of each 12 ms block (works at 20 MS/s); two blocks at 4.5 or more ask for digital video, two below ask back. See [2026-12-12-digital-detect.md](../experiments/2026-12-12-digital-detect.md).

@@ -13,6 +13,7 @@ use wvrx::analog::{
     video::{self, NTSC, Standard},
 };
 use wvrx::aviq::read_frame;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wvrx::canvas::{self, Canvas};
 use wvrx::digital::{self, detect::cp_score};
 use num_complex::Complex32 as C32;
@@ -68,10 +69,14 @@ struct Second {
     clicks: usize,
     noise: f32,
     digital_frames: u32,
+    // From a new picture being ready to the frame that carries it going out, summed, and how many.
+    wait: Duration,
+    waited: u32,
 }
 
 fn main() {
     wvrx::qos::from_env();
+    STAMP.store(std::env::var("WVRX_STAMP").is_ok_and(|v| v == "1"), Ordering::Relaxed);
     let mut stdin = std::io::stdin().lock();
     let stdout = std::io::stdout();
     let video_out = !stdout.is_terminal();
@@ -94,6 +99,8 @@ fn main() {
     let (mut digital_mode, mut sec, mut drops) = ("", Second::default(), 0u64);
     let mut cpu = Duration::ZERO;
     let mut next_status = Instant::now();
+    // When the analog and digital video pictures last became new and haven't gone out yet.
+    let (mut ready_an, mut ready_digital): (Option<Instant>, Option<Instant>) = (None, None);
     loop {
         let h = match read_frame(&mut stdin, &mut iq, &mut raw) {
             Ok(Some(h)) => h,
@@ -132,6 +139,7 @@ fn main() {
                 digital_mode = fr.slots.mode.name;
                 sec.digital_frames += 1;
                 digital_pic.digital(&fr.picture, fr.slots.mode.wide, &mut scratch);
+                ready_digital.get_or_insert_with(Instant::now);
             }
             // Never decoded since asking, or lost for long enough: give the channel back to analog for a while.
             let since = if digital_last > digital_asked { t - digital_last } else { t - digital_asked };
@@ -163,6 +171,7 @@ fn main() {
                 sec.noise = fl.noise;
                 let frame = an.post.frame(fl);
                 analog_pic.analog(&frame.data, video::WIDTH, frame.height);
+                ready_an.get_or_insert_with(Instant::now);
             }
             if an.dec.locked() {
                 want_digital = false;
@@ -196,11 +205,15 @@ fn main() {
         } else {
             "none"
         };
+        let (pic, ready) = if mode == "digital" { (&digital_pic, &mut ready_digital) } else { (&analog_pic, &mut ready_an) };
         while t >= next_out {
             next_out += 1.0 / canvas::RATE;
-            let pic = if mode == "digital" { &digital_pic } else { &analog_pic };
             if video_out && write_frame(&mut out, &pic.data).is_err() {
                 return;
+            }
+            if let Some(r) = ready.take() {
+                sec.wait += r.elapsed();
+                sec.waited += 1;
             }
         }
         if Instant::now() >= next_status {
@@ -214,15 +227,36 @@ fn main() {
 }
 
 fn write_frame(out: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
-    out.write_all(data)?;
+    if STAMP.load(Ordering::Relaxed) {
+        let mut d = data.to_vec();
+        stamp(&mut d);
+        out.write_all(&d)?;
+    } else {
+        out.write_all(data)?;
+    }
     out.flush()
+}
+
+static STAMP: AtomicBool = AtomicBool::new(false);
+
+/// Writes the wall-clock milliseconds (mod 2^32) as 32 black and white bars, 40 pixels each, across the bottom 16
+/// rows, so a viewer can measure the delay from here to its screen.
+fn stamp(d: &mut [u8]) {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u32;
+    let w = canvas::WIDTH;
+    for y in canvas::HEIGHT - 16..canvas::HEIGHT {
+        for b in 0..32 {
+            let v = if ms >> (31 - b) & 1 == 1 { 235 } else { 16 };
+            d[y * w + b * 40..y * w + b * 40 + 40].fill(v);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn status(an: &Analog, mode: &str, want: &str, score: f32, digital_mode: &str, sec: &Second, drops: u64, cpu: Duration) {
     let s = &an.dec.stats;
     eprintln!(
-        "{{\"mode\":\"{mode}\",\"want\":\"{want}\",\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"digital_score\":{score:.2},\"digital_mode\":\"{digital_mode}\",\"digital_frames\":{},\"drops\":{drops},\"cpu\":{:.3}}}",
+        "{{\"mode\":\"{mode}\",\"want\":\"{want}\",\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"digital_score\":{score:.2},\"digital_mode\":\"{digital_mode}\",\"digital_frames\":{},\"drops\":{drops},\"cpu\":{:.3},\"wait_ms\":{:.1}}}",
         mode != "none",
         an.std.name,
         sec.fields,
@@ -231,6 +265,7 @@ fn status(an: &Analog, mode: &str, want: &str, score: f32, digital_mode: &str, s
         s.acquisitions,
         s.losses,
         sec.digital_frames,
-        cpu.as_secs_f64()
+        cpu.as_secs_f64(),
+        sec.wait.as_secs_f64() * 1e3 / sec.waited.max(1) as f64
     );
 }
