@@ -7,34 +7,42 @@
 <style>
   :root { color-scheme: dark; --bg: #111316; --card: #1b1e23; --line: #2c3038; --text: #e6e8eb; --muted: #8b929c; --accent: #4f9cf9; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  header { display: flex; align-items: baseline; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
-  header h1 { margin: 0; font-size: 17px; font-weight: 600; }
-  header span { color: var(--muted); }
-  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; padding: 16px 20px; }
-  .rx { background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-  .top { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+  html, body { height: 100%; }
+  body { margin: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 6px 14px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  header span { color: var(--muted); font-size: 12px; }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr)); grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr)); gap: 8px; padding: 8px; }
+  .rx { display: flex; flex-direction: column; min-height: 0; background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .top { display: flex; align-items: center; gap: 8px; padding: 4px 8px; white-space: nowrap; }
   .id { color: var(--muted); font-weight: 600; }
-  .ch { font-size: 22px; font-weight: 700; letter-spacing: 0.5px; }
-  .mhz { color: var(--muted); }
-  .pill { margin-left: auto; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--line); }
+  .ch { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; }
+  .mhz { color: var(--muted); font-size: 12px; }
+  .pill { padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--line); }
   .pill.ok { background: color-mix(in srgb, var(--ok) 22%, transparent); color: var(--ok); }
   .pill.warn { background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--warn); }
   .pill.bad { background: color-mix(in srgb, var(--bad) 22%, transparent); color: var(--bad); }
-  .video { position: relative; aspect-ratio: 4 / 3; background: #000; }
+  .meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; }
+  .body { flex: 1; min-height: 0; display: flex; gap: 6px; padding: 0 6px 6px; }
+  .screen { flex: 1; min-width: 0; container-type: size; display: grid; place-items: center; }
+  /* Largest 4:3 box that fits the space beside the channel column. */
+  .video { position: relative; width: min(100cqw, 100cqh * 4 / 3); aspect-ratio: 4 / 3; background: #000; }
   .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
-  .controls { padding: 10px 12px; display: grid; gap: 8px; }
-  .row { display: flex; gap: 6px; flex-wrap: wrap; }
-  button { flex: 1; min-width: 38px; padding: 6px 0; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+  .tune { flex: none; width: 54px; display: flex; flex-direction: column; gap: 3px; }
+  select { padding: 2px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; text-align: center; }
+  button { padding: 0; border: 1px solid var(--line); border-radius: 5px; background: transparent; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
   button:hover { border-color: var(--accent); }
   button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .tune button { flex: 1; min-height: 0; line-height: 1.1; }
   button small { display: block; font-weight: 400; font-size: 10px; color: var(--muted); }
   button.on small { color: #dbe9ff; }
-  .meta { display: flex; gap: 14px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
-  .meta code { color: var(--text); user-select: all; }
-  .url { display: flex; align-items: center; gap: 6px; }
-  .url button { flex: none; min-width: 0; padding: 2px 6px; font-size: 12px; font-weight: 400; color: var(--muted); }
+  .copy { padding: 1px 6px; font-size: 11px; font-weight: 400; color: var(--muted); }
   .empty { color: var(--muted); padding: 40px 20px; }
+  @media (max-width: 800px), (max-height: 420px) {
+    main { display: flex; flex-direction: column; }
+    .screen { container-type: normal; }
+    .video { width: 100%; }
+  }
 </style>
 </head>
 <body>
@@ -64,45 +72,43 @@ async function tune(id, channel) {
 function card(rx) {
   const c = { root: el('section', 'rx'), band: null };
   const top = el('div', 'top');
-  c.ch = el('span', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill');
-  top.append(el('span', 'id', rx.id), c.ch, c.mhz, c.pill);
+  c.ch = el('span', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill'); c.meta = el('span', 'meta');
+  top.append(el('span', 'id', rx.id), c.ch, c.mhz, c.pill, c.meta, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
+  const body = el('div', 'body');
+  const screen = el('div', 'screen');
   const video = el('div', 'video');
   c.frame = el('iframe');
   c.frame.allow = 'autoplay';
   c.src = rx.webrtc + '?controls=false&muted=true&autoplay=true&playsinline=true';
   c.frame.src = c.src;
   video.append(c.frame);
-  const controls = el('div', 'controls');
-  c.bandRow = el('div', 'row'); c.chanRow = el('div', 'row');
-  c.bandButtons = bands.map(b => {
-    const btn = el('button', '', b.name);
-    btn.onclick = () => { c.band = b.name; draw(c, c.last); };
-    c.bandRow.append(btn);
-    return btn;
-  });
+  screen.append(video);
+  const column = el('div', 'tune');
+  c.bandSelect = el('select');
+  c.bandSelect.title = 'Band';
+  c.bandSelect.append(...bands.map(b => el('option', '', b.name)));
+  c.bandSelect.onchange = () => { c.band = c.bandSelect.value; draw(c, c.last); };
+  column.append(c.bandSelect);
   c.chanButtons = [...Array(8)].map((_, i) => {
     const btn = el('button');
     btn.onclick = () => tune(rx.id, (c.band || c.last.channel[0]) + (i + 1));
-    c.chanRow.append(btn);
+    column.append(btn);
     return btn;
   });
-  c.meta = el('div', 'meta');
-  controls.append(c.bandRow, c.chanRow, c.meta, address('RTSP', rx.rtsp), address('RTMP', rx.rtmp));
-  c.root.append(top, video, controls);
+  body.append(screen, column);
+  c.root.append(top, body);
   return c;
 }
 
-function address(label, text) {
-  const row = el('div', 'meta url');
-  const copy = el('button', '', 'Copy');
-  copy.title = `Copy the ${label} address`;
+function copyButton(label, text) {
+  const copy = el('button', 'copy', label);
+  copy.title = `Copy ${text}`;
   copy.onclick = async () => {
     await copyText(text);
     copy.textContent = 'Copied';
-    setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
+    setTimeout(() => { copy.textContent = label; }, 1200);
   };
-  row.append(el('span', '', label), el('code', '', text), copy);
-  return row;
+  return copy;
 }
 
 function status(rx) {
@@ -127,10 +133,11 @@ function draw(c, rx) {
   c.pill.textContent = label;
   c.pill.className = 'pill ' + cls;
   c.pill.title = why;
-  c.bandButtons.forEach((b, i) => b.classList.toggle('on', bands[i].name === band));
+  if (c.bandSelect.value !== band) c.bandSelect.value = band;
   const mhz = (bands.find(b => b.name === band) || bands[0]).mhz;
   c.chanButtons.forEach((b, i) => {
     b.innerHTML = `${band}${i + 1}<small>${mhz[i]}</small>`;
+    b.title = `Tune to ${band}${i + 1}, ${mhz[i]} MHz`;
     b.classList.toggle('on', ch === band + (i + 1));
   });
   const facts = [];
@@ -140,11 +147,8 @@ function draw(c, rx) {
   if (rx.bus) facts.push(`USB ${rx.bus}-${rx.port}`);
   if (rx.fake) facts.push('fake');
   if (why) facts.push(why);
-  const text = facts.join('\n');
-  if (c.facts !== text) {
-    c.facts = text;
-    c.meta.replaceChildren(...facts.map(f => el('span', '', f)));
-  }
+  c.meta.textContent = facts.join(' · ');
+  c.meta.title = facts.join('\n');
 }
 
 // navigator.clipboard needs a secure context (a LAN address over plain HTTP is not) and may be refused.
@@ -174,6 +178,10 @@ async function refresh() {
   document.getElementById('summary').textContent = `${list.length} receiver${list.length === 1 ? '' : 's'}`;
   tracksideStatus();
   if (list.length && !cards.size) grid.innerHTML = '';
+  // 1 or 2 receivers side by side, 3 or 4 in a 2x2 grid.
+  const cols = Math.min(2, Math.max(1, list.length));
+  grid.style.setProperty('--cols', cols);
+  grid.style.setProperty('--rows', Math.max(1, Math.ceil(list.length / cols)));
   for (const rx of list) {
     let c = cards.get(rx.id);
     if (!c) {
