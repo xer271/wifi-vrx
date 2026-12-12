@@ -50,6 +50,9 @@ fn blank(std: &Standard) -> Vec<u8> {
 }
 
 fn main() {
+    if std::env::var("WVRX_QOS").map_or(true, |v| v != "0") {
+        wvrx::qos::interactive();
+    }
     let mut stdin = std::io::stdin().lock();
     let stdout = std::io::stdout();
     let video_out = !stdout.is_terminal();

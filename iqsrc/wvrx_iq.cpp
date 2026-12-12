@@ -26,6 +26,7 @@
 #include <thread>
 #include <mach-o/dyld.h>
 #include <poll.h>
+#include <pthread/qos.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
