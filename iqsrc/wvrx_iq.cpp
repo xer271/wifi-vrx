@@ -276,10 +276,27 @@ bool pick(int &bus, std::string &port) {
 
 } // namespace
 
+// QoS class from WVRX_QOS (interactive by default, default, utility, background); later threads inherit it.
+static void set_qos() {
+  const char *e = std::getenv("WVRX_QOS");
+  const std::string q = e ? e : "";
+  qos_class_t c;
+  if (q.empty() || q == "interactive")
+    c = QOS_CLASS_USER_INTERACTIVE;
+  else if (q == "utility")
+    c = QOS_CLASS_UTILITY;
+  else if (q == "background")
+    c = QOS_CLASS_BACKGROUND;
+  else
+    return;
+  pthread_set_qos_class_self_np(c, 0);
+}
+
 int main(int argc, char **argv) {
   std::signal(SIGPIPE, SIG_IGN);
   std::signal(SIGINT, [](int) { stop_req = 1; });
   std::signal(SIGTERM, [](int) { stop_req = 1; });
+  set_qos();
   RxSettings set;
   bool usb3_only = false;
   if (argc == 4 && std::string(argv[1]) == "--usb3-request") {

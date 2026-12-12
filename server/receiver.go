@@ -21,6 +21,8 @@ type config struct {
 	IQ, Live, FFmpeg string
 	RTSPPort         int
 	Bitrate          string
+	// QoS goes to wvrx-iq and wvrx-live as WVRX_QOS.
+	QoS string
 	// DigitalArgs go to wvrx-iq: the digital video centre offset and level, to tune on the Wi-Fi adapter.
 	DigitalArgs []string
 	// Replay, when set, stands wvrx-iq-replay with these arguments in for each adapter.
@@ -251,6 +253,9 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 		iq = command(ctx, cfg.Replay[0], cfg.Replay[1:]...)
 	}
 	live := command(ctx, cfg.Live)
+	for _, c := range []*exec.Cmd{iq, live} {
+		c.Env = append(os.Environ(), "WVRX_QOS="+cfg.QoS)
+	}
 	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", fmt.Sprintf("%dx%d", videoWidth, videoHeight), "-framerate", strconv.Itoa(videoRate), "-i", "pipe:0")
 
 	iqOut, liveIn, err := os.Pipe()

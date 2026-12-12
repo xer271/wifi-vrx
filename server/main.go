@@ -29,6 +29,7 @@ func main() {
 	rtmpPort := flag.Int("rtmp", 1935, "RTMP port (for FPV Trackside)")
 	webrtcPort := flag.Int("webrtc", 8889, "WebRTC (web player) port")
 	bitrate := flag.String("bitrate", "6M", "H.264 bitrate per receiver")
+	qos := flag.String("qos", "interactive", "macOS QoS class for wvrx-iq and wvrx-live: interactive (performance cores), default, utility or background")
 	digitalOffset := flag.String("digital-offset", "0", "Digital video: MHz between the adapter's centre and the carrier, passed to wvrx-iq")
 	digitalLevel := flag.String("digital-level", "450,900", "Digital video: the I/Q level range wvrx-iq's gain control holds, LOW,HIGH")
 	digitalPerBus := flag.Int("digital-per-bus", 1, "most receivers on one USB bus at 40 MS/s for digital video at once")
@@ -40,7 +41,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate,
+	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate, QoS: *qos,
 		DigitalArgs: []string{"--digital-offset", *digitalOffset, "--digital-level", *digitalLevel}}
 	if *replay != "" {
 		cfg.Replay = append(append([]string{*replayBin}, strings.Split(*replay, ",")...), "--half", "--loop")

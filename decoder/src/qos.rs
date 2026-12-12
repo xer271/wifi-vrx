@@ -1,18 +1,31 @@
-//! macOS quality of service: at the default class a busy Mac runs the decoders on efficiency cores, where the
-//! analog decoder takes 2.7 times the CPU (82 % of a core against 30 %) and falls behind.
+//! macOS quality of service. At the default class a busy Mac may run the decoders on efficiency cores, where
+//! the analog decoder takes 2.7 times the CPU (82 % of a core against 30 %).
 
-/// Asks for performance cores for this thread and the threads it starts later.
-pub fn interactive() {
+/// Sets this thread's (and its later threads') QoS class from `WVRX_QOS`: interactive (the default),
+/// default (leave it to the OS), utility or background.
+pub fn from_env() {
+    let name = std::env::var("WVRX_QOS").unwrap_or_default();
+    let class = match name.as_str() {
+        "" | "interactive" => 0x21,
+        "utility" => 0x11,
+        "background" => 0x09,
+        "default" | "0" => return,
+        other => {
+            eprintln!("qos: unknown WVRX_QOS {other:?}, leaving the default");
+            return;
+        }
+    };
     #[cfg(target_os = "macos")]
     {
-        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
         unsafe extern "C" {
             fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
         }
         // SAFETY: a plain libc call on the current thread.
-        let r = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+        let r = unsafe { pthread_set_qos_class_self_np(class, 0) };
         if r != 0 {
             eprintln!("qos: pthread_set_qos_class_self_np returned {r}");
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = class;
 }
