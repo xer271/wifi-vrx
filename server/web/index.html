@@ -16,10 +16,13 @@
   .id { color: var(--muted); font-weight: 600; }
   .ch { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; }
   .mhz { color: var(--muted); font-size: 12px; }
-  .pill { padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--line); }
+  .pill { min-width: 72px; text-align: center; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--line); }
   .pill.ok { background: color-mix(in srgb, var(--ok) 22%, transparent); color: var(--ok); }
   .pill.warn { background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--warn); }
   .pill.bad { background: color-mix(in srgb, var(--bad) 22%, transparent); color: var(--bad); }
+  .mode { width: 62px; padding: 1px 0; border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-align: center; color: var(--muted); border: 1px solid var(--line); }
+  .mode.analog { color: #f0883e; border-color: color-mix(in srgb, #f0883e 50%, transparent); }
+  .mode.digital { color: #bc8cff; border-color: color-mix(in srgb, #bc8cff 50%, transparent); }
   .meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; }
   .body { flex: 1; min-height: 0; display: flex; gap: 6px; padding: 0 6px 6px; }
   .screen { flex: 1; min-width: 0; container-type: size; display: grid; place-items: center; }
@@ -77,8 +80,8 @@ async function tune(id, channel) {
 function card(rx) {
   const c = { root: el('section', 'rx'), band: null };
   const top = el('div', 'top');
-  c.ch = el('span', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill'); c.meta = el('span', 'meta');
-  top.append(el('span', 'id', rx.id), c.ch, c.mhz, c.pill, c.meta, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
+  c.ch = el('span', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill'); c.mode = el('span', 'mode'); c.meta = el('span', 'meta');
+  top.append(el('span', 'id', rx.id), c.ch, c.mhz, c.pill, c.mode, c.meta, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
   const body = el('div', 'body');
   const screen = el('div', 'screen');
   const video = el('div', 'video');
@@ -138,6 +141,9 @@ function draw(c, rx) {
   c.pill.textContent = label;
   c.pill.className = 'pill ' + cls;
   c.pill.title = why;
+  const mode = rx.mode || 'none';
+  c.mode.textContent = mode.toUpperCase();
+  c.mode.className = 'mode ' + mode;
   if (c.bandSelect.value !== band) c.bandSelect.value = band;
   const mhz = (bands.find(b => b.name === band) || bands[0]).mhz;
   c.chanButtons.forEach((b, i) => {

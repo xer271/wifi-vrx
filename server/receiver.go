@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -30,6 +31,8 @@ type receiver struct {
 	Port string
 	Fake bool
 
+	// engine is the decoder in use: "analog", or "digital" once there is a live digital video decoder (fakes pretend).
+	engine  string
 	mu      sync.Mutex
 	channel string
 	state   string
@@ -50,6 +53,7 @@ type receiverJSON struct {
 	Channel string         `json:"channel"`
 	MHz     int            `json:"mhz"`
 	State   string         `json:"state"`
+	Mode    string         `json:"mode"`
 	Error   string         `json:"error,omitempty"`
 	Since   time.Time      `json:"since"`
 	IQ      map[string]any `json:"iq,omitempty"`
@@ -57,14 +61,22 @@ type receiverJSON struct {
 }
 
 func newReceiver(id string, bus int, port string, fake bool, channel string) *receiver {
-	return &receiver{ID: id, Bus: bus, Port: port, Fake: fake, channel: channel, state: "starting", since: time.Now(), restart: make(chan struct{}, 1)}
+	engine := "analog"
+	if fake && strings.ContainsAny(id[len(id)-1:], "02468") {
+		engine = "digital"
+	}
+	return &receiver{ID: id, Bus: bus, Port: port, Fake: fake, engine: engine, channel: channel, state: "starting", since: time.Now(), restart: make(chan struct{}, 1)}
 }
 
 func (r *receiver) snapshot() receiverJSON {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	_, mhz, _ := channelMHz(r.channel)
-	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
+	mode := "none"
+	if locked, _ := r.live["locked"].(bool); r.state == "running" && locked {
+		mode = r.engine
+	}
+	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
 }
 
 func (r *receiver) setState(s, err string) {
@@ -283,7 +295,8 @@ func (r *receiver) runFake(ctx context.Context, cfg config) error {
 			return nil
 		case <-tick.C:
 			r.mu.Lock()
-			r.live = map[string]any{"locked": true, "std": "NTSC", "fields": 60, "clicks": 0, "noise": 0.2 + rand.Float64()*0.3}
+			// L band stands in for an empty channel, so the page's unlocked state can be seen.
+			r.live = map[string]any{"locked": !strings.HasPrefix(ch, "L"), "std": "NTSC", "fields": 60, "clicks": 0, "noise": 0.2 + rand.Float64()*0.3}
 			r.iq = map[string]any{"ev": "status", "state": "streaming", "centre_hz": float64(mhz+6) * 1e6, "gain": 12.0, "level": 600 + rand.Float64()*100}
 			r.mu.Unlock()
 		}
