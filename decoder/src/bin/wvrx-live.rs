@@ -12,7 +12,9 @@ use wvrx::analog::{
     post::Post,
     video::{self, NTSC, Standard},
 };
-use wvrx::aviq::read_frame;
+use wvrx::aviq::{Header, read_frame};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wvrx::canvas::{self, Canvas};
 use wvrx::digital::{self, detect::cp_score};
@@ -72,8 +74,6 @@ impl Nco {
 }
 
 struct Analog {
-    hb: Halfband,
-    dm: Demod,
     dec: video::Decoder,
     post: Post,
     std: &'static Standard,
@@ -90,21 +90,76 @@ struct Second {
     waited: u32,
 }
 
-fn main() {
+/// One AVIQ frame after the front end: mixed to 0 Hz, with its discriminator output while analog runs.
+struct Block {
+    h: Header,
+    iq: Vec<C32>,
+    f: Vec<f32>,
+    cpu: Duration,
+}
+
+/// Reading, DC, NCO and the FM discriminator, on a thread of their own so a stream can spread over two efficiency
+/// cores. Blocks come back on `free` for reuse.
+fn front_end(tx: SyncSender<Block>, free: Receiver<Block>, analog: Arc<AtomicBool>) {
     wvrx::qos::from_env();
-    STAMP.store(std::env::var("WVRX_STAMP").is_ok_and(|v| v == "1"), Ordering::Relaxed);
     let mut stdin = std::io::stdin().lock();
-    let stdout = std::io::stdout();
-    let video_out = !stdout.is_terminal();
-    let mut out = stdout.lock();
-    let (mut iq, mut raw, mut z, mut f, mut fields, mut frames) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-    let mut an = Analog { hb: Halfband::new(), dm: Demod::new(), dec: video::Decoder::new(), post: Post::new(), std: &NTSC };
-    an.post.tnr = std::env::var("WVRX_TNR").map_or(true, |v| v != "0");
-    let mut digital: Option<digital::stream::Decoder> = None;
+    let (mut raw, mut z) = (vec![], vec![]);
+    let (mut hb, mut dm) = (Halfband::new(), Demod::new());
     let mut nco = Nco { hz: 0.0, fs: 20e6, rot: C32::new(1.0, 0.0) };
     // The adapter's own DC offset, about 12 counts: without a signal it outweighs the noise, and after the NCO it is
     // a steady tone the discriminator reads as a constant dark level instead of snow.
     let mut dc = C32::new(0.0, 0.0);
+    let mut generation = None;
+    loop {
+        let mut b = free.try_recv().unwrap_or_else(|_| Block { h: Header::default(), iq: vec![], f: vec![], cpu: Duration::ZERO });
+        let h = match read_frame(&mut stdin, &mut b.iq, &mut raw) {
+            Ok(Some(h)) => h,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("wvrx-live: {e}");
+                std::process::exit(1);
+            }
+        };
+        let t0 = Instant::now();
+        if generation != Some(h.generation) {
+            generation = Some(h.generation);
+            (hb, dm) = (Halfband::new(), Demod::new());
+            nco = Nco { hz: h.shift_hz, fs: h.fs, rot: C32::new(1.0, 0.0) };
+        }
+        if !b.iq.is_empty() {
+            let mean = b.iq.iter().sum::<C32>() / b.iq.len() as f32;
+            dc += (mean - dc) * 0.05;
+        }
+        nco.hz = h.shift_hz;
+        nco.mix(&mut b.iq, dc);
+        b.f.clear();
+        if analog.load(Ordering::Relaxed) {
+            let x: &[C32] = if h.fs > 30e6 {
+                z.clear();
+                hb.push(&b.iq, &mut z);
+                &z
+            } else {
+                &b.iq
+            };
+            dm.push(x, &mut b.f);
+        }
+        (b.h, b.cpu) = (h, t0.elapsed());
+        if tx.send(b).is_err() {
+            return;
+        }
+    }
+}
+
+fn main() {
+    wvrx::qos::from_env();
+    STAMP.store(std::env::var("WVRX_STAMP").is_ok_and(|v| v == "1"), Ordering::Relaxed);
+    let stdout = std::io::stdout();
+    let video_out = !stdout.is_terminal();
+    let mut out = stdout.lock();
+    let (mut fields, mut frames) = (vec![], vec![]);
+    let mut an = Analog { dec: video::Decoder::new(), post: Post::new(), std: &NTSC };
+    an.post.tnr = std::env::var("WVRX_TNR").map_or(true, |v| v != "0");
+    let mut digital: Option<digital::stream::Decoder> = None;
     let mut generation = None;
     // Digital video at 20 MS/s (WVRX_DIGITAL_RATE=20) keeps the rate, so the retune after asking is what says it's tuned.
     let digital20 = std::env::var("WVRX_DIGITAL_RATE").is_ok_and(|v| v == "20");
@@ -120,32 +175,26 @@ fn main() {
     let mut next_status = Instant::now();
     // When the analog and digital video pictures last became new and haven't gone out yet.
     let (mut ready_an, mut ready_digital): (Option<Instant>, Option<Instant>) = (None, None);
-    loop {
-        let h = match read_frame(&mut stdin, &mut iq, &mut raw) {
-            Ok(Some(h)) => h,
-            Ok(None) => break,
-            Err(e) => {
-                eprintln!("wvrx-live: {e}");
-                std::process::exit(1);
-            }
-        };
+    let analog_on = Arc::new(AtomicBool::new(true));
+    // About 13 ms of blocks at 20 MS/s: room for jitter between the threads, not for latency.
+    let (tx, rx) = sync_channel::<Block>(32);
+    let (free_tx, free_rx) = channel();
+    std::thread::spawn({
+        let a = analog_on.clone();
+        move || front_end(tx, free_rx, a)
+    });
+    while let Ok(b) = rx.recv() {
+        let (h, iq) = (b.h, &b.iq);
         let t0 = Instant::now();
+        cpu += b.cpu;
         if generation != Some(h.generation) {
             generation = Some(h.generation);
             digital_tuned = want_digital;
             // The video decoder carries on: its flywheel rides over the gap, so a retune shows snow, not black.
-            (an.hb, an.dm) = (Halfband::new(), Demod::new());
-            nco = Nco { hz: h.shift_hz, fs: h.fs, rot: C32::new(1.0, 0.0) };
             digital = None;
             det_buf.clear();
         }
         drops += h.dropped() as u64;
-        if !iq.is_empty() {
-            let mean = iq.iter().sum::<C32>() / iq.len() as f32;
-            dc += (mean - dc) * 0.05;
-        }
-        nco.hz = h.shift_hz;
-        nco.mix(&mut iq, dc);
         let dt = iq.len() as f64 / h.fs;
         t += dt;
         let digital_live = t - digital_last < DIGITAL_LOST;
@@ -174,16 +223,7 @@ fn main() {
 
         // Analog runs unless digital video is showing pictures.
         if !(want_digital && digital_live) {
-            let z: &[C32] = if h.fs > 30e6 {
-                z.clear();
-                an.hb.push(&iq, &mut z);
-                &z
-            } else {
-                &iq
-            };
-            f.clear();
-            an.dm.push(z, &mut f);
-            an.dec.push(&f, &mut fields);
+            an.dec.push(&b.f, &mut fields);
             for fl in fields.drain(..) {
                 an.std = fl.std;
                 sec.fields += 1;
@@ -218,6 +258,7 @@ fn main() {
             }
         }
         cpu += t0.elapsed();
+        analog_on.store(!(want_digital && t - digital_last < DIGITAL_LOST), Ordering::Relaxed);
 
         let mode = if want_digital && digital_live {
             "digital"
@@ -244,6 +285,7 @@ fn main() {
             cpu = Duration::ZERO;
             next_status += Duration::from_secs(1);
         }
+        let _ = free_tx.send(b);
     }
 }
 
