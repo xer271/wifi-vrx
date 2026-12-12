@@ -1,6 +1,7 @@
 //! Decode a digital video capture. WVRX_BENCH=N repeats the decode N times and prints each stage's best time as a share
 //! of one core (ms of CPU per second of signal / 10). WVRX_STREAM=N runs the streaming decoder, N samples at a
-//! time.
+//! time. WVRX_RATE=20 first cuts a 40 MS/s capture to 20 MS/s, low-passed at WVRX_BW MHz (default 9.5) as the
+//! adapter's own filter would, and streams that.
 
 use wvrx::digital::{
     codec,
@@ -93,8 +94,8 @@ fn emit(frames: usize, f: &FrameSlots, pic: &codec::Picture, out: Option<&Path>,
 }
 
 /// The same through the streaming decoder, fed `chunk` raw samples at a time.
-fn decode_stream(raw: &[C32], chunk: usize, out: Option<&Path>, verbose: bool) -> [Duration; 9] {
-    let mut d = Decoder::new();
+fn decode_stream(raw: &[C32], fs: f64, chunk: usize, out: Option<&Path>, verbose: bool) -> [Duration; 9] {
+    let mut d = Decoder::at(fs);
     let mut frames = vec![];
     let mut n = 0;
     for c in raw.chunks(chunk).map(Some).chain([None]) {
@@ -127,10 +128,19 @@ fn main() {
         std::process::exit(1);
     });
     let raw = &raw[skip.min(raw.len())..];
+    let fs = std::env::var("WVRX_RATE").map_or(40e6, |v| v.parse::<f64>().unwrap() * 1e6);
+    let halved;
+    let raw = if fs < 30e6 {
+        let bw: f64 = std::env::var("WVRX_BW").map_or(9.5, |v| v.parse().unwrap());
+        halved = halve(raw, bw * 1e6 / 40e6);
+        &halved[..]
+    } else {
+        raw
+    };
     let reps: usize = std::env::var("WVRX_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let chunk: usize = std::env::var("WVRX_STREAM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let chunk: usize = std::env::var("WVRX_STREAM").ok().and_then(|v| v.parse().ok()).unwrap_or(if fs < 30e6 { 65536 } else { 0 });
     let run = |out: Option<&Path>, verbose: bool| {
-        if chunk > 0 { decode_stream(raw, chunk, out, verbose) } else { decode(raw, out, verbose) }
+        if chunk > 0 { decode_stream(raw, fs, chunk, out, verbose) } else { decode(raw, out, verbose) }
     };
     let mut best = run(out.as_deref(), true);
     for _ in 0..reps {
@@ -139,11 +149,17 @@ fn main() {
             *b = (*b).min(v);
         }
     }
-    let secs = raw.len() as f64 / 40e6;
+    let secs = raw.len() as f64 / fs;
     let pct = |d: Duration| d.as_secs_f64() / secs * 100.0;
     let total: Duration = best.iter().sum();
     let parts: Vec<String> = STAGES.iter().zip(best).map(|(n, d)| format!("{n} {:.1}", pct(d))).collect();
     println!("% of a core: {} | total {:.1}", parts.join(", "), pct(total));
+}
+
+/// Every second sample after a low-pass at `fc` of the input rate.
+fn halve(raw: &[C32], fc: f64) -> Vec<C32> {
+    let h = wvrx::analog::demod::kaiser_sinc(127, fc, 7.0);
+    raw.windows(h.len()).step_by(2).map(|w| w.iter().zip(&h).map(|(x, &c)| x * c).sum()).collect()
 }
 
 fn write_ppm(path: &Path, p: &codec::Picture, width: usize) {

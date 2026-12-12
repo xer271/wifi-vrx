@@ -70,8 +70,13 @@ impl Default for Decoder {
 
 impl Decoder {
     pub fn new() -> Self {
+        Self::at(40e6)
+    }
+
+    /// For raw samples at `fs`, 40 or 20 MS/s.
+    pub fn at(fs: f64) -> Self {
         Decoder {
-            rs: Resampler::new(),
+            rs: Resampler::new(fs),
             y: vec![],
             y0: 0,
             lock: None,

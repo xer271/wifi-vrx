@@ -1,4 +1,5 @@
-//! 40 → 27 MS/s, as digitalrx: remove a 2048-sample running mean, halve, then scipy's resample_poly(x, 27, 40).
+//! 40 → 27 MS/s, as digitalrx: remove a 2048-sample running mean, halve, then scipy's resample_poly(x, 27, 40). The
+//! streaming Resampler also takes 20 MS/s (27/20), where the outer carriers past ±10 MHz are lost.
 
 use num_complex::Complex32 as C32;
 use std::f64::consts::PI;
@@ -18,10 +19,10 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-/// firwin(801, 1/40, kaiser 5.0), unit DC gain, times 27.
-fn taps() -> Vec<f32> {
+/// firwin(801, 1/max(27, down), kaiser 5.0), unit DC gain, times 27.
+fn taps(down: usize) -> Vec<f32> {
     let n = 2 * HALF + 1;
-    let fc = 1.0 / DOWN as f64;
+    let fc = 1.0 / UP.max(down) as f64;
     let b0 = bessel_i0(5.0);
     let h: Vec<f64> = (0..n)
         .map(|i| {
@@ -78,6 +79,8 @@ fn dot(sr: &[f32], si: &[f32], tp: &[f32; TAPS]) -> C32 {
 /// running mean, so the output starts where the batch version stops reflecting at the start.
 pub struct Resampler {
     phases: Vec<[f32; TAPS]>,
+    down: usize,
+    dc_half: usize,
     raw: Vec<C32>,
     /// Global index of raw[0], and of xr[0] and xi[0].
     r0: usize,
@@ -93,16 +96,22 @@ pub struct Resampler {
 
 impl Default for Resampler {
     fn default() -> Self {
-        Self::new()
+        Self::new(40e6)
     }
 }
 
 impl Resampler {
-    pub fn new() -> Self {
-        let dc = DC_HALF as usize;
+    /// From `fs` = 40 or 20 MS/s.
+    pub fn new(fs: f64) -> Self {
+        let down = (fs / 1e6).round() as usize;
+        assert!(down == 40 || down == 20, "Digital video input must be 40 or 20 MS/s, not {fs}");
+        // The DC window keeps its 51 µs.
+        let dc = DC_HALF as usize * down / DOWN;
         let m = (dc + TAPS - 1) * UP;
         Resampler {
-            phases: phases(&taps()),
+            down,
+            dc_half: dc,
+            phases: phases(&taps(down)),
             raw: vec![],
             r0: 0,
             x0: dc,
@@ -110,13 +119,14 @@ impl Resampler {
             xi: vec![],
             dc: (0.0, 0.0),
             k: 0,
-            m: (m - HALF).div_ceil(DOWN),
+            m: (m - HALF).div_ceil(down),
         }
     }
 
     /// Appends the outputs that `raw` completes to `out`.
     pub fn push(&mut self, raw: &[C32], out: &mut Vec<C32>) {
-        let dc = DC_HALF as usize;
+        let (dc, down) = (self.dc_half, self.down);
+        let norm = (4 * dc) as f64;
         self.raw.extend_from_slice(raw);
         let end = self.r0 + self.raw.len();
         if self.k == 0 {
@@ -138,8 +148,8 @@ impl Resampler {
         let (xr, xi) = (&mut self.xr[n0..], &mut self.xi[n0..]);
         let (lo, mid, hi) = (&raw[base - dc..base - dc + todo], &raw[base..base + todo], &raw[base + dc..base + dc + todo]);
         for j in 0..todo {
-            xr[j] = mid[j].re * 0.5 - (sr / 4096.0) as f32;
-            xi[j] = mid[j].im * 0.5 - (si / 4096.0) as f32;
+            xr[j] = mid[j].re * 0.5 - (sr / norm) as f32;
+            xi[j] = mid[j].im * 0.5 - (si / norm) as f32;
             sr += hi[j].re as f64 - lo[j].re as f64;
             si += hi[j].im as f64 - lo[j].im as f64;
         }
@@ -149,13 +159,13 @@ impl Resampler {
         let (xr, xi, x0) = (&self.xr[..], &self.xi[..], self.x0);
         let m0 = self.m;
         let mut m1 = m0;
-        while (m1 * DOWN + HALF) / UP < xend {
+        while (m1 * down + HALF) / UP < xend {
             m1 += 1;
         }
         let o0 = out.len();
         out.resize(o0 + (m1 - m0), C32::new(0.0, 0.0));
         for (m, o) in (m0..m1).zip(&mut out[o0..]) {
-            let t = m * DOWN;
+            let t = m * down;
             let i0 = (t + HALF) / UP + 1 - TAPS - x0;
             *o = dot(&xr[i0..i0 + TAPS], &xi[i0..i0 + TAPS], &self.phases[(t + HALF) % UP]);
         }
@@ -167,7 +177,7 @@ impl Resampler {
             self.raw.drain(..keep_r - self.r0);
             self.r0 = keep_r;
         }
-        let keep_x = ((self.m * DOWN + HALF) / UP + 1 - TAPS).min(xend);
+        let keep_x = ((self.m * down + HALF) / UP + 1 - TAPS).min(xend);
         if keep_x - self.x0 > 1 << 16 {
             self.xr.drain(..keep_x - self.x0);
             self.xi.drain(..keep_x - self.x0);
@@ -204,7 +214,7 @@ pub fn resample(raw: &[C32]) -> Vec<C32> {
             raw[refl(k + DC_HALF)] - raw[refl(k - DC_HALF)]
         };
     }
-    let h = taps();
+    let h = taps(DOWN);
     let phases = phases(&h);
     let nout = (n * UP).div_ceil(DOWN);
     let mut y = vec![C32::new(0.0, 0.0); nout];
@@ -250,7 +260,7 @@ mod tests {
         };
         let raw: Vec<C32> = (0..200_000).map(|_| C32::new(rnd(), rnd())).collect();
         let batch = resample(&raw);
-        let mut rs = Resampler::new();
+        let mut rs = Resampler::new(40e6);
         let m0 = rs.m;
         let mut out = vec![];
         for chunk in raw.chunks(8191) {
