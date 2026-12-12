@@ -3,6 +3,7 @@
 
 pub mod codec;
 pub mod consts;
+pub mod detect;
 pub mod fft;
 pub mod frame;
 pub mod modes;
