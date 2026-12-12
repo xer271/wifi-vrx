@@ -51,7 +51,7 @@ The USB 3 request runs in a fresh exec'd wvrx-iq, because macOS aborts a forked 
 ## API
 
 - `GET /api/channels`: the bands and their eight frequencies in MHz.
-- `GET /api/receivers`: every receiver, with channel, MHz, state (`starting`, `running`, `restarting`, `stopped`), mode (`analog` or `digital` while locked, else `none`; fakes report `digital` on even receivers and no lock on L band), the latest wvrx-iq and wvrx-live status objects, and its RTSP, RTMP and WebRTC URLs.
+- `GET /api/receivers`: every receiver, with channel, MHz, state (`starting`, `running`, `restarting`, `stopped`), mode (`analog` or `digital` while locked, else `none`; fakes report `digital` on even receivers and no lock on L band), the latest wvrx-iq and wvrx-live status objects, its RTSP, RTMP and WebRTC URLs, and the stream's width and height (the page sizes each video to them).
 - `GET /api/receivers/{id}`: one receiver.
 - `PUT /api/receivers/{id}/channel` with `{"channel":"R4"}`: retune, by channel name as in [analog.md](analog.md) or by frequency in MHz (`"5769"`) when it is in the band table.
 - `GET /api/trackside`: the FPV Trackside being followed, the selected race, its channels and the last error; 404 without `-trackside`.

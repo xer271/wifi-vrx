@@ -23,6 +23,9 @@ type config struct {
 	Bitrate          string
 }
 
+// The size of every receiver's stream, as wvrx-live writes it.
+const videoWidth, videoHeight = 720, 480
+
 // receiver is one adapter (or a fake) and the pipeline that turns it into an RTSP stream:
 // wvrx-iq | wvrx-live | ffmpeg (VideoToolbox H.264) -> mediamtx.
 type receiver struct {
@@ -198,7 +201,7 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 	r.mu.Unlock()
 	iq := command(ctx, cfg.IQ, "--bus", strconv.Itoa(r.Bus), "--port", r.Port, "--freq", ch)
 	live := command(ctx, cfg.Live)
-	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv422p", "-s", "720x480", "-framerate", "60000/1001", "-i", "pipe:0")
+	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv422p", "-s", fmt.Sprintf("%dx%d", videoWidth, videoHeight), "-framerate", "60000/1001", "-i", "pipe:0")
 
 	iqOut, liveIn, err := os.Pipe()
 	if err != nil {
@@ -274,7 +277,7 @@ func (r *receiver) runFake(ctx context.Context, cfg config) error {
 	r.mu.Unlock()
 	_, mhz, _ := channelMHz(ch)
 	label := fmt.Sprintf("%s  %s  %d MHz  (fake)", r.ID, ch, mhz)
-	src := fmt.Sprintf("testsrc2=size=720x480:rate=60000/1001,drawtext=text='%s':fontsize=36:fontcolor=white:box=1:boxcolor=black@0.6:x=24:y=24", label)
+	src := fmt.Sprintf("testsrc2=size=%dx%d:rate=60000/1001,drawtext=text='%s':fontsize=36:fontcolor=white:box=1:boxcolor=black@0.6:x=24:y=24", videoWidth, videoHeight, label)
 	enc := r.encoder(ctx, cfg, "-re", "-f", "lavfi", "-i", src)
 	enc.Stderr = os.Stderr
 	if err := enc.Start(); err != nil {

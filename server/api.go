@@ -17,6 +17,8 @@ type receiverView struct {
 	RTSP   string `json:"rtsp"`
 	RTMP   string `json:"rtmp"`
 	WebRTC string `json:"webrtc"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
 }
 
 func (s *server) routes() http.Handler {
@@ -76,6 +78,8 @@ func (s *server) view(r *http.Request, rx *receiver) receiverView {
 	}
 	return receiverView{
 		receiverJSON: rx.snapshot(),
+		Width:        videoWidth,
+		Height:       videoHeight,
 		RTSP:         fmt.Sprintf("rtsp://%s/%s", net.JoinHostPort(host, fmt.Sprint(s.rtspPort)), rx.ID),
 		RTMP:         fmt.Sprintf("rtmp://%s/%s", net.JoinHostPort(host, fmt.Sprint(s.rtmpPort)), rx.ID),
 		WebRTC:       fmt.Sprintf("http://%s/%s/", net.JoinHostPort(host, fmt.Sprint(s.webrtcPort)), rx.ID),
