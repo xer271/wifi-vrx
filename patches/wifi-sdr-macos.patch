@@ -1,7 +1,7 @@
-diff --git a/src/recording.cpp b/src/recording.cpp
+diff --git i/src/recording.cpp w/src/recording.cpp
 index 7428017..f372c3a 100644
---- a/src/recording.cpp
-+++ b/src/recording.cpp
+--- i/src/recording.cpp
++++ w/src/recording.cpp
 @@ -178,6 +178,7 @@ bool RecFile::put(Out &o, const void *data, size_t n) {
    // Flush behind: start writeback of each finished 16 MiB block and wait for the one kFlushLag blocks
    // before it, so dirty pages stay bounded (no huge fsync at the end) while short stalls are absorbed. A
@@ -18,3 +18,16 @@ index 7428017..f372c3a 100644
    return true;
  }
  
+diff --git i/src/stream88xx.h w/src/stream88xx.h
+index 1e300f3..8da7cae 100644
+--- i/src/stream88xx.h
++++ w/src/stream88xx.h
+@@ -30,7 +30,7 @@ struct StreamCfg {
+   LaRingCfg la;            // la.rate_sel picks the rate (80 MHz >> rate_sel; LaRingCfg default 2)
+   bool synthetic = false;  // host-filled banks, LA left stopped: transport/framing self-test
+   int depth = 32;          // bulk-IN transfers kept queued
+-  int guard_us = 20;       // ship a bank this long after the ADC is due to finish it (< 0: test only)
++  int guard_us = 0;        // ship a bank this long after the ADC is due to finish it (macOS: 20 made every 40 MS/s bank late) (< 0: test only)
+   bool gapped = false;     // capture one bank, stop, ship, re-arm (banks not contiguous)
+   unsigned pkt_timeout_ms = 200;
+   // 8822B, continuous, la.igi >= 0: the stream follows this IGI while it runs, no restart (FINDINGS

@@ -31,7 +31,7 @@ func main() {
 	bitrate := flag.String("bitrate", "6M", "H.264 bitrate per receiver")
 	digitalOffset := flag.String("digital-offset", "0", "Digital video: MHz between the adapter's centre and the carrier, passed to wvrx-iq")
 	digitalLevel := flag.String("digital-level", "450,900", "Digital video: the I/Q level range wvrx-iq's gain control holds, LOW,HIGH")
-	digitalPerBus := flag.Int("digital-per-bus", 2, "most receivers on one USB bus at 40 MS/s for digital video at once")
+	digitalPerBus := flag.Int("digital-per-bus", 1, "most receivers on one USB bus at 40 MS/s for digital video at once")
 	replay := flag.String("replay", "", "with -fake: comma-separated captures that wvrx-iq-replay plays into the real decoder instead of a test pattern")
 	replayArgs := flag.String("replay-args", "--switch 8", "more wvrx-iq-replay flags, e.g. --switch 8 --snr 12 --cfo 30000")
 	replayBin := flag.String("replay-bin", "target/release/wvrx-iq-replay", "wvrx-iq-replay binary")

@@ -37,7 +37,7 @@ flowchart LR
 
 ## Costs
 
-At 20 MS/s: wvrx-live about 30 % of an M4 core, wvrx-iq about 26 % (mostly system time on the pipe). USB 160 MB/s per adapter, so four per USB 3 Gen 2 hub. At 40 MS/s: wvrx-live about 40 %, wvrx-iq about 40 %, USB 320 MB/s, two per hub.
+At 20 MS/s: wvrx-live about 30 % of an M4 core, wvrx-iq about 26 % (mostly system time on the pipe). USB 160 MB/s per adapter, so four per USB 3 Gen 2 hub. At 40 MS/s: wvrx-live about 40 %, wvrx-iq about 40 %, USB 320 MB/s, and on a shared hub only while every other adapter on it is idle ([2026-12-12-usb-40msps-hub.md](../experiments/2026-12-12-usb-40msps-hub.md)).
 
 ## Open
 

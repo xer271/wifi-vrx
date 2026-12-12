@@ -46,7 +46,7 @@ wvrx-live always writes 1280x720 yuv420p at 60 fps, analog (pillarboxed at 4:3) 
 
 - Detection: while analog has no lock, wvrx-live scores the cyclic-prefix correlation of each 12 ms block (works at 20 MS/s); two blocks at 4.5 or more ask for digital video, two below ask back. See [2026-12-12-digital-detect.md](../experiments/2026-12-12-digital-detect.md).
 - At 40 MS/s, if no digital video frame comes within 2 s (or frames stop for 2 s), it asks for analog again and holds off detection for 10 s; an analog lock also ends digital video.
-- USB budget: at most `-digital-per-bus` receivers (default 2) on one USB bus run at 40 MS/s at once. Another that finds digital video stays at 20 MS/s, shows no picture, and its card says the bus has no room. When any process exits, the others are stopped and the pipeline restarts after 1 s, doubling to 10 s; a run over 10 s resets the pause.
+- USB budget: at most `-digital-per-bus` receivers (default 1) on one USB bus run at 40 MS/s at once. On the 4-port hub, 40 MS/s streams only while no other adapter on the hub streams at all (see [2026-12-12-usb-40msps-hub.md](../experiments/2026-12-12-usb-40msps-hub.md)), so for digital video the adapters need to be spread over the Mac's own ports. Another that finds digital video stays at 20 MS/s, shows no picture, and its card says the bus has no room. When any process exits, the others are stopped and the pipeline restarts after 1 s, doubling to 10 s; a run over 10 s resets the pause.
 
 ## Adapters
 
