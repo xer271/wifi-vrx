@@ -40,18 +40,34 @@ struct Nco {
 }
 
 impl Nco {
-    fn mix(&mut self, x: &mut [C32]) {
+    /// x[k] = (x[k] - dc) e^(-jωk), continuing the phase from the last call.
+    fn mix(&mut self, x: &mut [C32], dc: C32) {
         if self.hz == 0.0 {
+            x.iter_mut().for_each(|v| *v -= dc);
             return;
         }
         let w = -2.0 * PI * self.hz / self.fs;
         let step = C32::new(w.cos() as f32, w.sin() as f32);
-        let mut r = self.rot;
-        for v in x.iter_mut() {
-            *v *= r;
-            r *= step;
+        // Eight phasors a sample apart, each advanced by eight samples: independent multiplies that vectorise.
+        let mut r = [C32::new(0.0, 0.0); 8];
+        r[0] = self.rot;
+        for k in 1..8 {
+            r[k] = r[k - 1] * step;
         }
-        self.rot = r / r.norm();
+        let step8 = r[7] * step / self.rot;
+        let mut chunks = x.chunks_exact_mut(8);
+        for c in &mut chunks {
+            for k in 0..8 {
+                c[k] = (c[k] - dc) * r[k];
+                r[k] *= step8;
+            }
+        }
+        let mut next = r[0];
+        for (k, v) in chunks.into_remainder().iter_mut().enumerate() {
+            *v = (*v - dc) * r[k];
+            next = r[k] * step;
+        }
+        self.rot = next / next.norm();
     }
 }
 
@@ -123,10 +139,9 @@ fn main() {
         if !iq.is_empty() {
             let mean = iq.iter().sum::<C32>() / iq.len() as f32;
             dc += (mean - dc) * 0.05;
-            iq.iter_mut().for_each(|v| *v -= dc);
         }
         nco.hz = h.shift_hz;
-        nco.mix(&mut iq);
+        nco.mix(&mut iq, dc);
         let dt = iq.len() as f64 / h.fs;
         t += dt;
         let digital_live = t - digital_last < DIGITAL_LOST;
