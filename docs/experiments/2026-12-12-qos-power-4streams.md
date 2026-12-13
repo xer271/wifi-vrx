@@ -38,10 +38,24 @@ Follow-up, hub on external USB-C power (from 18:07), four streams at interactive
 - External power takes the current build from 20 to 23 restarts per 40 s to 1, so the hub's supply caused most of them. The builds don't differ beyond run-to-run spread.
 - kxuz no longer kept up with four streams (0.93 of a core each, against 0.62 this afternoon); the Mac had a load average near 9 from other work, so this run doesn't say why.
 
+Rerun of all four classes on the powered hub (18:36 to 18:40, powermetrics 5 s samples, the Mac otherwise quiet: idle 0.24 W):
+
+| QoS | CPU power | wvrx-live / wvrx-iq cores | Drops per stream | Backlog | Restarts per stream in 40 s |
+|---|---|---|---|---|---|
+| interactive | 6.8 W | 2.22 / 1.61 | 0 to 6/s | 2 ms | 6 to 9 |
+| default | 7.0 W | 2.02 / 1.43 | 0 | 1 to 2 ms | 6 to 9 |
+| utility | 7.0 W | 2.83 / 1.27 | 0 to 6/s | 75 to 101 ms | 0 |
+| background | 7.4 W | 3.05 / 1.19 | 21/s | 5 ms (skipping) | 0 |
+
+- Powered and with nothing else running, the class barely changes the watts: 6.8 to 7.4 W for four streams. The 11 W of the first run was other work on the Mac and the restarts, not the class.
+- E-cores take 30 to 40 % more CPU time for the same work, which cancels their lower power per core, and background still can't keep up with four streams.
+- Utility drops little but runs 75 to 100 ms behind, against the 100 ms cap: as much latency again as the whole pipeline.
+- Restarts at interactive and default vary from run to run (1 per 40 s in the bisect, 6 to 9 here).
+
 ## Verdict
 
-Interactive stays the default. The hub needs its external supply with four adapters: without it, stream restarts cost more than any QoS choice.
+Interactive stays the default: on the powered hub it is the cheapest class (6.8 W for four streams) and the only one with no added latency. The hub needs its external supply with four adapters.
 
 ## Next
 
-Retry utility and background on the powered hub, with wvrx-iq at a higher class than wvrx-live.
+The remaining restarts at interactive and default (up to 9 per 40 s per stream).
