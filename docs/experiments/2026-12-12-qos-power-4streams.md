@@ -26,10 +26,22 @@ Mean CPU power over the eight samples inside each measured window. Drops and res
 - Utility saves 23 % for a steady 6 drops a second per stream (about 0.5 % of banks) and 40 ms of backlog.
 - At interactive and default, wvrx-iq restarted its streams 10 to 23 times in 40 s, which is where their drops come from. The same four adapters ran clean at 20 MS/s earlier today, so this is new and not yet explained; the restarts fall as the class gets lower.
 
+Follow-up, hub on external USB-C power (from 18:07), four streams at interactive, 40 s per wvrx-live build:
+
+| wvrx-live build | Restarts per stream in 40 s | Drops per stream | wvrx-live per stream |
+|---|---|---|---|
+| kxuz (20 MS/s video, one thread) | 0 | 87 to 93/s, backlog at the 100 ms cap | 0.93 core |
+| rqpo (10 MS/s) | 0 to 3 | 0 | 0.57 core |
+| oykt (fused NCO) | 2 to 6 | 0 | 0.45 core |
+| mwor (two threads) | 1 | 0 | 0.45 core |
+
+- External power takes the current build from 20 to 23 restarts per 40 s to 1, so the hub's supply caused most of them. The builds don't differ beyond run-to-run spread.
+- kxuz no longer kept up with four streams (0.93 of a core each, against 0.62 this afternoon); the Mac had a load average near 9 from other work, so this run doesn't say why.
+
 ## Verdict
 
-Interactive stays the default. The stream restarts come first: they cost more than any QoS choice.
+Interactive stays the default. The hub needs its external supply with four adapters: without it, stream restarts cost more than any QoS choice.
 
 ## Next
 
-Find why wvrx-iq restarts at the higher classes on four streams. Then retry utility, and background with wvrx-iq at a higher class than wvrx-live.
+Retry utility and background on the powered hub, with wvrx-iq at a higher class than wvrx-live.
