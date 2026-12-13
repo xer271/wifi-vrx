@@ -396,11 +396,25 @@ int main(int argc, char **argv) {
   // The most signal waiting in the ring over the last second: latency added when wvrx-live falls behind.
   double backlog_max = 0;
   bool skip_pending = false;
+  uint64_t restarts_seen = 0;
+  auto next_fault_check = std::chrono::steady_clock::now();
   size_t power_n = 0;
   for (;;) {
     const auto now = std::chrono::steady_clock::now();
     if (stop_req || (seconds > 0 && std::chrono::duration<double>(now - t0).count() >= seconds))
       break;
+    if (now >= next_fault_check) {
+      // Every restart with its reason and wall-clock time, so restarts can be lined up across adapters.
+      const RxStatus st = rx.status();
+      if (st.restarts != restarts_seen) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr, "{\"ev\":\"restart\",\"t_ms\":%lld,\"restarts\":%llu,\"why\":\"%s\"}\n",
+                     static_cast<long long>(ms), static_cast<unsigned long long>(st.restarts), st.last_fault.c_str());
+        restarts_seen = st.restarts;
+      }
+      next_fault_check = now + std::chrono::milliseconds(20);
+    }
     if (now >= next_status) {
       const RxStatus st = rx.status();
       std::fprintf(stderr,
