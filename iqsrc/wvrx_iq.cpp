@@ -373,6 +373,10 @@ int main(int argc, char **argv) {
   std::fprintf(stderr, "{\"ev\":\"open\",\"ok\":1,\"chip\":\"%s\",\"superspeed\":%d,\"paths\":%d}\n", caps.chip.c_str(),
                caps.superspeed, caps.paths);
   rx.start([](const uint8_t *bank, size_t n, const BankMeta &m) {
+    if (m.skipped) {
+      drops += m.skipped;
+      drop_pending = true;
+    }
     const uint64_t h = head.load(std::memory_order_relaxed);
     if (h - tail.load(std::memory_order_acquire) >= kRing) {
       drops++;

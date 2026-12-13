@@ -1,3 +1,27 @@
+diff --git i/src/receiver.cpp w/src/receiver.cpp
+index b86d2e7..74ab2b1 100644
+--- i/src/receiver.cpp
++++ w/src/receiver.cpp
+@@ -398,6 +398,7 @@ void Receiver::worker() {
+         _st.error.clear();
+       }
+       meta.seq = seq++;
++      meta.skipped = bi.skipped;
+       meta.gain_db = bi.igi < 0 ? -1 : gain_of(bi.igi, _caps.cu);
+       {
+         std::lock_guard<std::mutex> l(_m);
+diff --git i/src/receiver.h w/src/receiver.h
+index 42488ad..4e04739 100644
+--- i/src/receiver.h
++++ w/src/receiver.h
+@@ -73,6 +73,7 @@ const char *rx_state_name(RxState s);
+ 
+ struct BankMeta {
+   uint64_t seq = 0;      // banks delivered since start()
++  uint32_t skipped = 0;  // banks lost just before this one without a restart (they shipped late)
+   uint32_t gen = 0;      // stream run (changes on every restart: reset DSP state when it does)
+   uint32_t cfg = 0;      // settings generation (changes only when the caller changed settings)
+   double fs = 0;         // sample rate
 diff --git i/src/recording.cpp w/src/recording.cpp
 index 7428017..f372c3a 100644
 --- i/src/recording.cpp
@@ -18,8 +42,112 @@ index 7428017..f372c3a 100644
    return true;
  }
  
+diff --git i/src/stream88xx.cpp w/src/stream88xx.cpp
+index 05f9d81..8474b2e 100644
+--- i/src/stream88xx.cpp
++++ w/src/stream88xx.cpp
+@@ -255,6 +255,18 @@ StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const Ban
+     start();
+ 
+     const double budget5 = static_cast<double>(period5) - guard5;
++    // A bank that ships late was partly overwritten by the ADC: drop it and keep streaming, as the
++    // chip catches up once the bus does. Only a run of late banks this long (about 50 ms) is a fault, so
++    // a short stall shared by several adapters costs each a few banks, not a restart.
++    const unsigned max_late_run = std::max(8u, static_cast<unsigned>(50000.0 * 5 / period5));
++    unsigned late_run = 0, skipped = 0;
++    // A chip that fell behind also drops packets, so a bank can arrive short or run into the next one. Skip
++    // to the next trailer and take the bank number from it.
++    bool lost = false, resynced = false;
++    // Dropping banks keeps the stream up through a short stall, but an adapter that keeps dropping them is
++    // better off restarted: more than a tenth of a second's banks lost within one second is a fault.
++    const uint32_t win_banks = std::max(16u, static_cast<unsigned>(1e6 * 5 / period5));
++    uint32_t win_seq = 0, win_skip = 0;
+     for (uint32_t seq = 0;; seq++) {
+       if (stop && *stop)
+         break;
+@@ -299,12 +311,34 @@ StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const Ban
+           rd.release();
+           continue;
+         }
++        const bool is_trl = static_cast<size_t>(d.len) == 24 + kTrailerPayload && std::memcmp(d.data, trl_desc, 12) == 0;
+         const bool trailer = part == 4;
+         const uint8_t *want = trailer ? trl_desc : data_desc;
+         const size_t want_len = 24 + (trailer ? kTrailerPayload : kChunk);
+-        if (static_cast<size_t>(d.len) != want_len || std::memcmp(d.data, want, 12) != 0)
+-          throw std::runtime_error("framing: bank " + std::to_string(seq) + " part " + std::to_string(part) +
+-                                   " len " + std::to_string(d.len) + " desc " + hex12(d.data));
++        if (!lost && (static_cast<size_t>(d.len) != want_len || std::memcmp(d.data, want, 12) != 0)) {
++          if (seq == 0 || ++late_run > max_late_run)
++            throw std::runtime_error("framing: bank " + std::to_string(seq) + " part " + std::to_string(part) +
++                                     " len " + std::to_string(d.len) + " desc " + hex12(d.data));
++          lost = true;
++        }
++        if (lost) {
++          if (!is_trl) {
++            rd.release();
++            continue;
++          }
++          uint32_t at;
++          std::memcpy(&at, d.data + 24 + kPrefix, sizeof at);
++          if (at < seq || at - seq > 1000)
++            throw std::runtime_error("framing: lost at bank " + std::to_string(seq) + ", next trailer is bank " +
++                                     std::to_string(at));
++          skipped += at - seq + 1;
++          st.late_dropped += at - seq + 1;
++          seq = at;
++          lost = false;
++          resynced = true;
++          rd.release();
++          break;
++        }
+         if (!trailer) {
+           std::memcpy(bank.data() + chunk_off(part), d.data + 24, kChunk);
+         } else {
+@@ -316,15 +350,39 @@ StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const Ban
+           bi.late_us = static_cast<int32_t>(stamp[2] - stamp[1]) / 5.0;
+           bi.ship_us = static_cast<int32_t>(stamp[3] - stamp[2]) / 5.0;
+           bi.end_us = static_cast<int32_t>(stamp[3] - stamp[1]) / 5.0;
+-          if (!_c.gapped && bi.end_us * 5 > budget5) // gapped: the LA is stopped while a bank ships
+-            throw std::runtime_error("deadline: bank " + std::to_string(seq) + " ended " +
+-                                     std::to_string(bi.end_us) + " us after due");
++          if (!_c.gapped && bi.end_us * 5 > budget5) { // gapped: the LA is stopped while a bank ships
++            if (seq == 0 || ++late_run > max_late_run)
++              throw std::runtime_error("deadline: bank " + std::to_string(seq) + " ended " +
++                                       std::to_string(bi.end_us) + " us after due");
++          } else {
++            late_run = 0;
++          }
+         }
+         rd.release();
+         part++;
+       }
+       if (stopped)
+         break;
++      if (resynced) {
++        resynced = false;
++        continue;
++      }
++      if (late_run > 0) {
++        st.late_dropped++;
++        skipped++;
++        st.end_max_us = std::max(st.end_max_us, bi.end_us);
++        continue;
++      }
++      if (seq - win_seq >= win_banks) {
++        win_seq = seq;
++        win_skip = 0;
++      }
++      win_skip += skipped;
++      if (win_skip > win_banks / 10)
++        throw std::runtime_error("dropping banks: " + std::to_string(win_skip) + " lost in the last second, at bank " +
++                                 std::to_string(seq));
++      bi.skipped = skipped;
++      skipped = 0;
+       // CPU-written windows: descriptors ([104,128) and the 24 bytes before chunks 1..3) and the
+       // sentinel in the last sample. In live data the ADC must have overwritten all of them.
+       uint8_t *tail = bank.data() + kBankBytes - 8;
 diff --git i/src/stream88xx.h w/src/stream88xx.h
-index 1e300f3..8da7cae 100644
+index 1e300f3..e062bcb 100644
 --- i/src/stream88xx.h
 +++ w/src/stream88xx.h
 @@ -30,7 +30,7 @@ struct StreamCfg {
@@ -31,3 +159,19 @@ index 1e300f3..8da7cae 100644
    bool gapped = false;     // capture one bank, stop, ship, re-arm (banks not contiguous)
    unsigned pkt_timeout_ms = 200;
    // 8822B, continuous, la.igi >= 0: the stream follows this IGI while it runs, no restart (FINDINGS
+@@ -46,6 +46,7 @@ struct BankInfo {
+   double end_us = 0;       // end - due time; must stay below period - guard
+   bool stale = false;      // live: a stale descriptor survived (bank not rewritten by the ADC)
+   bool pattern_bad = false; // synthetic: payload differs from the fill pattern
++  unsigned skipped = 0;    // late banks dropped just before this one (their buffer was being overwritten)
+   int igi = -1;            // fixed gain the bank was captured at, both paths (-1: chip AGC, or a live
+                            // gain change may be part-way through the bank)
+ };
+@@ -54,6 +55,7 @@ struct StreamStats {
+   uint64_t banks = 0;
+   unsigned strays = 0;     // non-C2H packets skipped (MAC RX frames)
+   unsigned stale = 0;
++  unsigned late_dropped = 0; // banks that shipped late, dropped without a restart
+   unsigned pattern_bad = 0;
+   unsigned start_retries = 0; // starts repeated because the first packet never came (issue #2)
+   unsigned depth = 0;      // bulk-IN transfers posted: below StreamCfg::depth when usbfs memory ran short
