@@ -100,6 +100,8 @@ struct Lock {
     std: &'static Standard,
     /// Stream index of the last edge where the standard was detected afresh.
     detected: f64,
+    /// Detections in a row that found nothing; each doubles the wait before the next, up to IDLE_MAX.
+    idle: u32,
     /// False for the start-up flywheel, whose levels are guesses: until a detection measures them, no edge is trusted.
     measured: bool,
     sign: f32,
@@ -130,6 +132,7 @@ impl Lock {
         Lock {
             std,
             detected: edge,
+            idle: 0,
             measured: true,
             sign,
             edge,
@@ -179,6 +182,9 @@ const HSYNC: std::ops::RangeInclusive<usize> = (3.5 * US) as usize..=(6.0 * US) 
 /// An edge must stay low for 80 % of this (1 µs).
 const LOW_RUN: usize = US as usize;
 const LOST_AFTER: u32 = 40;
+/// While nothing is found, detection backs off to once per 2^IDLE_MAX half-windows (64 ms): an empty channel
+/// would otherwise spend most of its CPU on it.
+const IDLE_MAX: u32 = 4;
 /// Misses after which the edge is looked for across the whole line, not just near where it should be.
 const WIDE_AFTER: u32 = 3;
 /// A jump between samples, as a fraction of black to white, that only an FM click makes (0.5 at 20 MS/s).
@@ -273,11 +279,14 @@ impl Decoder {
         if i < ACQ {
             return;
         }
-        let Some((sign, std, tip, blank, first)) = Self::detect(&self.buf[i - ACQ..i]) else { return };
+        let Some((sign, std, tip, blank, first)) = Self::detect(&self.buf[i - ACQ..i]) else {
+            l.idle = (l.idle + 1).min(IDLE_MAX);
+            return;
+        };
         let first = (self.b0 + (i - ACQ + first) as u64) as f64 - 1.0;
         let edge = first + ((l.edge - first) / std.line).round() * std.line;
         if std::ptr::eq(std, l.std) {
-            (l.sign, l.tip, l.blank, l.edge, l.misses, l.measured) = (sign, tip, blank, edge, 0, true);
+            (l.sign, l.tip, l.blank, l.edge, l.misses, l.measured, l.idle) = (sign, tip, blank, edge, 0, true, 0);
         } else {
             *l = Lock::new(std, sign, edge, tip, blank);
         }
@@ -288,7 +297,7 @@ impl Decoder {
     /// noise still makes fields of snow and a returning signal lands back in place.
     fn lines(&mut self, out: &mut Vec<Field>) {
         loop {
-            if self.lock.lost() && self.lock.edge - self.lock.detected >= (ACQ / 2) as f64 {
+            if self.lock.lost() && self.lock.edge - self.lock.detected >= ((ACQ / 2) << self.lock.idle) as f64 {
                 self.redetect();
             }
             let l = &mut self.lock;
@@ -326,6 +335,7 @@ impl Decoder {
                         self.stats.acquisitions += 1;
                     }
                     l.misses = 0;
+                    l.idle = 0;
                 }
                 None => {
                     // A pulse elsewhere in the line moves the clock there, but it still counts as a miss until the
