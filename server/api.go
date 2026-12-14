@@ -29,6 +29,10 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/receivers", func(w http.ResponseWriter, r *http.Request) {
 		views := []receiverView{}
 		for _, rx := range s.list() {
+			// An unplugged adapter's receiver is kept for its return, but not shown.
+			if rx.snapshot().State == "stopped" {
+				continue
+			}
 			views = append(views, s.view(r, rx))
 		}
 		writeJSON(w, http.StatusOK, views)

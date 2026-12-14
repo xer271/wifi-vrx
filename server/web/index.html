@@ -205,6 +205,13 @@ async function refresh() {
     }
     draw(c, rx);
   }
+  const ids = new Set(list.map((rx) => rx.id));
+  for (const [id, c] of cards) {
+    if (!ids.has(id)) {
+      c.root.remove();
+      cards.delete(id);
+    }
+  }
 }
 
 async function tracksideStatus() {
