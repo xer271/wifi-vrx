@@ -9,39 +9,45 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body { margin: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  #strip { padding: 3px 10px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  main { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr)); grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr)); gap: 8px; padding: 8px; }
-  .rx { display: flex; flex-direction: column; min-height: 0; background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-  .top { display: flex; align-items: center; gap: 8px; padding: 4px 8px; white-space: nowrap; }
+  #strip { position: fixed; z-index: 2; top: 4px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 2px 8px; border-radius: 4px; background: rgb(0 0 0 / 0.65); color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr)); grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr)); gap: 2px; background: #000; }
+  /* Each cell docks its controls in whatever room the video's shape leaves (side or bottom), or overlays them on hover. */
+  .rx { position: relative; display: flex; gap: 2px; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg); }
+  .rx[data-dock="bottom"] { flex-direction: column; }
+  .screen { flex: 1; min-width: 0; min-height: 0; container-type: size; display: grid; place-items: center; }
+  .video { --ar: 16 / 9; position: relative; width: min(100cqw, 100cqh * var(--ar)); aspect-ratio: var(--ar); background: #000; }
+  .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; pointer-events: none; }
+  .info { position: absolute; z-index: 1; top: 4px; left: 4px; max-width: calc(100% - 8px); display: flex; align-items: center; gap: 6px; padding: 2px 6px; border-radius: 4px; background: rgb(0 0 0 / 0.6); white-space: nowrap; font-size: 12px; }
   .id { color: var(--muted); font-weight: 600; }
-  .ch { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; }
-  .mhz { color: var(--muted); font-size: 12px; }
-  .pill, .mode { flex: none; padding: 1px 0; border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-align: center; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); }
-  .pill { width: 84px; }
+  .ch { font-size: 14px; font-weight: 700; letter-spacing: 0.5px; }
+  .mhz { color: var(--muted); }
+  .pill, .mode { flex: none; padding: 0 4px; border-radius: 3px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); }
   .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
   .pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
   .pill.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
-  .mode { width: 62px; }
   .mode.analog { color: #f0883e; border-color: color-mix(in srgb, #f0883e 50%, transparent); }
   .mode.digital { color: #bc8cff; border-color: color-mix(in srgb, #bc8cff 50%, transparent); }
-  .meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; }
-  .body { flex: 1; min-height: 0; display: flex; gap: 6px; padding: 0 6px 6px; }
-  .screen { flex: 1; min-width: 0; container-type: size; display: grid; place-items: center; }
-  /* The largest box of the stream's own shape that fits beside the channel column; the player letterboxes otherwise. */
-  .video { --ar: 4 / 3; position: relative; width: min(100cqw, 100cqh * var(--ar)); aspect-ratio: var(--ar); background: #000; }
-  .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
-  .tune { flex: none; width: 54px; display: flex; flex-direction: column; gap: 3px; }
-  select { padding: 2px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; text-align: center; }
-  button { padding: 0; border: 1px solid var(--line); border-radius: 5px; background: transparent; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+  .extra { display: none; align-items: center; gap: 6px; min-width: 0; }
+  .meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; }
+  .rx:hover .extra, .rx.show .extra { display: flex; }
+  .tune { flex: none; display: flex; gap: 2px; }
+  .rx[data-dock="side"] .tune { width: 50px; flex-direction: column; }
+  .rx[data-dock="bottom"] .tune { height: 30px; }
+  .rx[data-dock="over"] .tune { position: absolute; z-index: 1; left: 4px; right: 4px; bottom: 4px; height: 30px; padding: 2px; border-radius: 5px; background: rgb(0 0 0 / 0.7); display: none; }
+  .rx[data-dock="over"]:hover .tune, .rx[data-dock="over"].show .tune { display: flex; }
+  select { padding: 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; text-align: center; }
+  button { padding: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
   button:hover { border-color: var(--accent); }
   button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .tune button { flex: 1; min-height: 0; max-height: 56px; line-height: 1.1; }
+  .tune button { flex: 1; min-width: 0; min-height: 0; max-height: 56px; line-height: 1.1; font-size: 13px; }
+  .rx:not([data-dock="side"]) .tune select { flex: 0 0 44px; }
   button small { display: block; font-weight: 400; font-size: 10px; color: var(--muted); }
   button.on small { color: #dbe9ff; }
-  .copy { padding: 1px 6px; font-size: 11px; font-weight: 400; color: var(--muted); }
+  .copy { padding: 0 5px; font-size: 11px; font-weight: 400; color: var(--muted); }
   .empty { color: var(--muted); padding: 40px 20px; }
-  @media (max-width: 800px), (max-height: 420px) {
-    main { display: flex; flex-direction: column; }
+  @media (max-width: 800px) and (orientation: portrait) {
+    main { display: flex; flex-direction: column; overflow-y: auto; }
+    .rx { flex: none; }
     .screen { container-type: normal; }
     .video { width: 100%; }
   }
@@ -78,21 +84,43 @@ async function tune(id, channel) {
   refresh();
 }
 
+const stacked = matchMedia('(max-width: 800px) and (orientation: portrait)');
+const SIDE = 52, BOTTOM = 32;
+
+// The video always gets the largest box of its shape that fits the whole cell; controls go in the room left over.
+function dock(c) {
+  const { width: w, height: h } = c.root.getBoundingClientRect();
+  if (!w || !h) return;
+  let mode = 'over', padX = 0, padY = 0;
+  if (stacked.matches) mode = 'bottom';
+  else if (w - h * c.ar >= SIDE) [mode, padX] = ['side', (w - h * c.ar - SIDE) / 2];
+  else if (h - w / c.ar >= BOTTOM) [mode, padY] = ['bottom', (h - w / c.ar - BOTTOM) / 2];
+  c.root.dataset.dock = mode;
+  // Padding the spare room evenly keeps the controls against the video rather than at the cell's edge.
+  c.root.style.padding = `${Math.floor(padY)}px ${Math.floor(padX)}px`;
+}
+const docker = new ResizeObserver((entries) => entries.forEach((e) => dock(e.target.card)));
+stacked.addEventListener('change', () => cards.forEach(dock));
+
 function card(rx) {
-  const c = { root: el('section', 'rx'), band: null };
-  const top = el('div', 'top');
+  const c = { root: el('section', 'rx'), band: null, ar: rx.width && rx.height ? rx.width / rx.height : 16 / 9 };
+  c.root.card = c;
+  const info = el('div', 'info');
   c.ch = el('span', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill'); c.mode = el('span', 'mode'); c.meta = el('span', 'meta');
-  top.append(el('span', 'id', rx.id), c.ch, c.mhz, c.pill, c.mode, c.meta, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
-  const body = el('div', 'body');
+  const extra = el('span', 'extra');
+  extra.append(c.mhz, c.mode, c.meta, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
+  info.append(el('span', 'id', rx.id), c.ch, c.pill, extra);
   const screen = el('div', 'screen');
   const video = el('div', 'video');
-  if (rx.width && rx.height) video.style.setProperty('--ar', `${rx.width} / ${rx.height}`);
+  video.style.setProperty('--ar', c.ar);
   c.frame = el('iframe');
   c.frame.allow = 'autoplay';
   c.src = rx.webrtc + '?controls=false&muted=true&autoplay=true&playsinline=true';
   c.frame.src = c.src;
-  video.append(c.frame);
+  video.append(c.frame, info);
   screen.append(video);
+  // Hover shows the overlays; a tap does the same on touch screens.
+  screen.onclick = () => c.root.classList.toggle('show');
   const column = el('div', 'tune');
   c.bandSelect = el('select');
   c.bandSelect.title = 'Band';
@@ -105,8 +133,8 @@ function card(rx) {
     column.append(btn);
     return btn;
   });
-  body.append(screen, column);
-  c.root.append(top, body);
+  c.root.append(screen, column);
+  docker.observe(c.root, { box: 'border-box' });
   return c;
 }
 
@@ -208,6 +236,7 @@ async function refresh() {
   const ids = new Set(list.map((rx) => rx.id));
   for (const [id, c] of cards) {
     if (!ids.has(id)) {
+      docker.unobserve(c.root);
       c.root.remove();
       cards.delete(id);
     }
