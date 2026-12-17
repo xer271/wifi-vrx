@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +34,8 @@ func main() {
 	qos := flag.String("qos", "interactive", "macOS QoS class for wvrx-iq and wvrx-live: interactive (performance cores), default, utility or background")
 	digitalOffset := flag.String("digital-offset", "0", "Digital video: MHz between the adapter's centre and the carrier, passed to wvrx-iq")
 	digitalLevel := flag.String("digital-level", "450,900", "Digital video: the I/Q level range wvrx-iq's gain control holds, LOW,HIGH")
+	digitalStartGain := flag.String("digital-start-gain", "", "Digital video: gain in dB wvrx-iq sets on switching to digital video, under host gain control; empty keeps the gain")
+	fastAttack := flag.Bool("fast-attack", false, "wvrx-iq also checks the level every 25 ms, analog and digital video, and steps straight down when it is too high (untested on a live VTX)")
 	digitalPerBus := flag.Int("digital-per-bus", 1, "most receivers on one USB bus at 40 MS/s for digital video at once")
 	digitalRate := flag.Int("digital-rate", 40, "Digital video: new receivers' MS/s, 40 or 20 (no USB budget, but the outer carriers past ±10 MHz are lost); each receiver can switch from the API")
 	replay := flag.String("replay", "", "with -fake: comma-separated captures that wvrx-iq-replay plays into the real decoder instead of a test pattern")
@@ -47,7 +50,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate, Encoder: *encoder, QoS: *qos,
-		DigitalRate: *digitalRate, DigitalArgs: []string{"--digital-offset", *digitalOffset, "--digital-level", *digitalLevel}}
+		DigitalRate: *digitalRate, IQArgs: iqArgs(*digitalOffset, *digitalLevel, *digitalStartGain, *fastAttack)}
 	if *replay != "" {
 		cfg.Replay = append(append([]string{*replayBin}, strings.Split(*replay, ",")...), "--half", "--loop")
 		cfg.Replay = append(cfg.Replay, strings.Fields(*replayArgs)...)
@@ -62,6 +65,9 @@ func main() {
 	m, err := startMediaMTX(ctx, *mtx, *rtspPort, *rtmpPort, *webrtcPort)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if _, err := strconv.ParseFloat(*digitalStartGain, 64); *digitalStartGain != "" && err != nil {
+		log.Fatalf("-digital-start-gain %q: want dB", *digitalStartGain)
 	}
 	if *digitalRate != 20 && *digitalRate != 40 {
 		log.Fatalf("-digital-rate %d: want 20 or 40", *digitalRate)
@@ -211,4 +217,15 @@ func (s *server) discover(ctx context.Context, wg *sync.WaitGroup) {
 		case <-time.After(3 * time.Second):
 		}
 	}
+}
+
+func iqArgs(offset, level, startGain string, fastAttack bool) []string {
+	args := []string{"--digital-offset", offset, "--digital-level", level}
+	if startGain != "" {
+		args = append(args, "--digital-start-gain", startGain)
+	}
+	if fastAttack {
+		args = append(args, "--fast-attack")
+	}
+	return args
 }

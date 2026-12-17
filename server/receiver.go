@@ -27,8 +27,8 @@ type config struct {
 	Encoder string
 	// QoS goes to wvrx-iq and wvrx-live as WVRX_QOS.
 	QoS string
-	// DigitalArgs go to wvrx-iq: the digital video centre offset and level, to tune on the Wi-Fi adapter.
-	DigitalArgs []string
+	// IQArgs go to wvrx-iq: the digital video centre offset, level and start gain, and fast attack, to tune on the Wi-Fi adapter.
+	IQArgs []string
 	// DigitalRate is new receivers' digital video I/Q rate, 20 or 40 MS/s.
 	DigitalRate int
 	// Replay, when set, stands wvrx-iq-replay with these arguments in for each adapter.
@@ -352,7 +352,7 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 		r.endRun = nil
 		r.mu.Unlock()
 	}()
-	args := append([]string{cfg.IQ, "--bus", strconv.Itoa(r.Bus), "--port", r.Port, "--freq", ch, "--digital-rate", digital}, cfg.DigitalArgs...)
+	args := append([]string{cfg.IQ, "--bus", strconv.Itoa(r.Bus), "--port", r.Port, "--freq", ch, "--digital-rate", digital}, cfg.IQArgs...)
 	if cfg.Replay != nil {
 		args = append(append([]string{}, cfg.Replay...), "--digital-rate", digital)
 	}

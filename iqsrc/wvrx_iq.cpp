@@ -2,7 +2,7 @@
 // wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
 //
 //   wvrx-iq --freq R4|5800 [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S] [--max-backlog MS]
-//           [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40]
+//           [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] [--digital-start-gain DB] [--fast-attack]
 //   wvrx-iq --list
 //
 // stdout: frames of a 40-byte header (AVIQ, u16 version 1, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
@@ -11,6 +11,9 @@
 // consumer mixes to 0 Hz. gen changes when the stream restarts (reset any lock).
 // stdin, one command a line: "freq MHZ", "gain DB", "agc", "auto" (host gain control, the default), "rate 20|40",
 // "mode digital" (--digital-rate, default 40 MS/s, the digital video centre offset and level) or "mode analog" (back). stderr: a JSON status line a second.
+// Host gain control measures the level every 4,000,000 words (100 ms at 40 MS/s, 200 ms at analog's 20) and steps
+// +2, -2 or -6 dB. --fast-attack also checks every 25 ms, in either mode, and steps straight down to the middle of the
+// level range when it is too high. --digital-start-gain sets the gain on switching to digital video. Both are off by default.
 //
 // The sink runs on libusb's event thread and only copies; unpacking and writing happen on the main thread.
 #include <algorithm>
@@ -130,6 +133,11 @@ std::atomic<double> level_low{kLevelLow}, level_high{kLevelHigh};
 // signal fills most of 40 MS/s, so the analog rule's +10 MHz would push one edge to the filter skirt) and the level
 // host gain control holds.
 double digital_offset = 0, digital_low = kLevelLow, digital_high = kLevelHigh, digital_rate = 40;
+// Untested on a live VTX: a signal that jumps past the compression point stays broken for one slow window per
+// -2/-6 dB step, and a strong digital video VTX starting at 20 dB loses the first ~0.3 s.
+bool fast_attack = false;
+double digital_start_gain = NAN;
+constexpr double kAttackMaxDb = 18;
 
 // The receiver notches its own centre (DC), and FM video crossing it bands at whatever brightness sits there; so
 // at 40 MS/s the centre goes this far above the carrier, and wvrx-live mixes the carrier back down.
@@ -167,9 +175,11 @@ void control(Receiver &rx) {
       s.agc = false, level_auto = true;
     else if (c == "rate" && n == 2)
       s.rate_sel = rate_sel_of(v);
-    else if (c == "mode" && std::string(arg) == "digital")
+    else if (c == "mode" && std::string(arg) == "digital") {
       s.rate_sel = rate_sel_of(digital_rate), offset_req = digital_offset, level_low = digital_low, level_high = digital_high;
-    else if (c == "mode" && std::string(arg) == "analog")
+      if (level_auto && !std::isnan(digital_start_gain))
+        s.gain_db = digital_start_gain;
+    } else if (c == "mode" && std::string(arg) == "analog")
       s.rate_sel = 2, offset_req = NAN, level_low = kLevelLow, level_high = kLevelHigh;
     else {
       std::fprintf(stderr, "{\"ev\":\"error\",\"error\":\"unknown command\"}\n");
@@ -337,6 +347,8 @@ int main(int argc, char **argv) {
     else if (k == "--digital-offset") digital_offset = mhz_or_hz(v), i++;
     else if (k == "--digital-rate") digital_rate = std::strtod(v, nullptr), i++;
     else if (k == "--digital-level" && std::sscanf(v, "%lf,%lf", &digital_low, &digital_high) == 2) i++;
+    else if (k == "--fast-attack") fast_attack = true;
+    else if (k == "--digital-start-gain") digital_start_gain = std::strtod(v, nullptr), i++;
     else if (k == "--rate") set.rate_sel = rate_sel_of(std::strtod(v, nullptr)), i++;
     else if (k == "--gain") set.gain_db = std::strtod(v, nullptr), level_auto = false, i++;
     else if (k == "--agc") set.agc = true, level_auto = false;
@@ -353,7 +365,7 @@ int main(int argc, char **argv) {
     }
     else {
       std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] "
-                           "[--seconds S] [--max-backlog MS] | --usb3 [--bus N --port P] | --list\n");
+                           "[--digital-start-gain DB] [--fast-attack] [--seconds S] [--max-backlog MS] | --usb3 [--bus N --port P] | --list\n");
       return 2;
     }
   }
@@ -418,6 +430,9 @@ int main(int argc, char **argv) {
   uint64_t restarts_seen = 0;
   auto next_fault_check = std::chrono::steady_clock::now();
   size_t power_n = 0;
+  double fast_power = 0;
+  size_t fast_n = 0;
+  bool fast_skip = false;
   for (;;) {
     const auto now = std::chrono::steady_clock::now();
     if (stop_req || (seconds > 0 && std::chrono::duration<double>(now - t0).count() >= seconds))
@@ -472,6 +487,38 @@ int main(int argc, char **argv) {
       power += double(out[2 * i]) * out[2 * i] + double(out[2 * i + 1]) * out[2 * i + 1];
     }
     power_n += words;
+    if (fast_attack) {
+      for (size_t i = 0; i < 2 * words; i++)
+        fast_power += double(out[i]) * out[i];
+      fast_n += words;
+    } else {
+      fast_power = 0;
+      fast_n = 0;
+      fast_skip = false;
+    }
+    if (fast_n > 0 && fast_n >= s.meta.fs * 0.025) {
+      const double fast_level = std::sqrt(fast_power / fast_n);
+      fast_power = 0;
+      fast_n = 0;
+      RxSettings g = rx.settings();
+      const double hi = level_high.load();
+      if (fast_skip) {
+        // This window began before the last step took effect.
+        fast_skip = false;
+      } else if (level_auto && !g.agc && fast_level > hi) {
+        const double target = std::sqrt(level_low.load() * hi);
+        const double step = std::max(std::round(20 * std::log10(target / fast_level)), -kAttackMaxDb);
+        const double to = std::clamp(g.gain_db + step, 0.0, caps.gain_max);
+        if (to != g.gain_db) {
+          g.gain_db = to;
+          rx.set(g);
+          fast_skip = true;
+          // The slow window holds samples from before the step; start it again so it does not step down twice.
+          power = 0;
+          power_n = 0;
+        }
+      }
+    }
     if (power_n >= 4'000'000) {
       level = std::sqrt(power / power_n);
       power = 0;
