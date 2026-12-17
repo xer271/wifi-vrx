@@ -6,7 +6,7 @@ Can the digital video decoder work from a 20 MS/s stream, so digital video recei
 
 ## Setup
 
-- Commit: this one. Suggested from the GPU/power thread.
+- Commit: this one.
 - Signal: the four C5 captures of 2026-11-04 (reference captures `iq-20261104-1912*.bin`, 40 MS/s, R8, 720p60), skipping the first 65536 samples.
 - `WVRX_RATE=20 wvrx-replay CAPTURE 65536` cuts a capture to 20 MS/s: a 127-tap Kaiser low-pass (β 7) at `WVRX_BW` MHz (default 9.5, standing in for the adapter's own filter), then every second sample. The streaming resampler takes 20 MS/s as 27/20.
 

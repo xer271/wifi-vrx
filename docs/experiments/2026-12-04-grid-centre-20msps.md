@@ -9,7 +9,7 @@ At 20 MS/s (half the USB load of 40 MS/s) the adapter tunes only on a 5 MHz grid
 - Commit: this one (wvrx-iq `--offset` now takes negative values).
 - Adapters: one T3U Plus, USB 3, host AGC (settled at 10 to 12 dB, level 640 to 810).
 - Signal: analog VTX on R4 (5769 MHz), on the desk, pointed at the white tape roll that banded before.
-- Captures: `scratchpad/g20/d{-4,1,6,-9}.aviq`, 3 s each, not kept.
+- Captures: one per offset D (-4, +1, +6, -9 MHz), 3 s each, not kept.
 
 ## Method
 

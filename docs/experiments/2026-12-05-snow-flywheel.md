@@ -7,7 +7,7 @@ When the signal faded past lock, wvrx-live showed black until it re-acquired. Ca
 ## Setup
 
 - Commit: this one.
-- Signal: R1 capture at 20 MS/s (`scratchpad/r1/d7.aviq`, 3 s, clean), turned into a test by `scratchpad/fade.py`: full signal to 0.8 s, a linear fade to nothing by 1.3 s, pure Gaussian noise (σ 150) to 1.8 s with one 8192-sample block (6.4 lines) cut out at 1.55 s so the line phase jumps, then a fade back by 2.3 s. Also an all-noise version.
+- Signal: R1 capture at 20 MS/s (3 s, clean, not kept), turned into a test by a throwaway script: full signal to 0.8 s, a linear fade to nothing by 1.3 s, pure Gaussian noise (σ 150) to 1.8 s with one 8192-sample block (6.4 lines) cut out at 1.55 s so the line phase jumps, then a fade back by 2.3 s. Also an all-noise version.
 
 ## Method
 
@@ -31,7 +31,7 @@ After:
 
 ### On the R8 transmitter
 
-`wvrx-iq --freq R8 --seconds 7` with `freq L1` sent on stdin after 4 s and `freq R8` after 6 s (`scratchpad/live8b.aviq`), then `wvrx-live`.
+`wvrx-iq --freq R8 --seconds 7` with `freq L1` sent on stdin after 4 s and `freq R8` after 6 s (not kept), then `wvrx-live`.
 
 ![R8, retuned to an empty L1 and back, every 12th frame](img/2026-12-05-retune-r8.jpg)
 
