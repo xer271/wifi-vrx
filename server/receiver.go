@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -28,7 +29,8 @@ type config struct {
 	QoS string
 	// DigitalArgs go to wvrx-iq: the digital video centre offset and level, to tune on the Wi-Fi adapter.
 	DigitalArgs []string
-	DigitalRate string
+	// DigitalRate is new receivers' digital video I/Q rate, 20 or 40 MS/s.
+	DigitalRate int
 	// Replay, when set, stands wvrx-iq-replay with these arguments in for each adapter.
 	Replay []string
 }
@@ -49,7 +51,7 @@ type receiver struct {
 	usb    *usbBudget
 
 	mu sync.Mutex
-	// rate is what wvrx-iq was last told: "analog" (20 MS/s) or "digital" (40 MS/s).
+	// rate is what wvrx-iq was last told: "analog" (20 MS/s) or "digital" (digitalMSPS).
 	rate    string
 	note    string
 	channel string
@@ -64,6 +66,8 @@ type receiver struct {
 
 	// analogMSPS is wvrx-live's analog video rate after the discriminator, 10 or 20, as WVRX_VIDEO_RATE.
 	analogMSPS int
+	// digitalMSPS is wvrx-iq's rate in digital video mode, 20 or 40; only 40 counts against the bus's USB budget.
+	digitalMSPS int
 	// endRun stops the running pipeline, so run starts it again at once.
 	endRun context.CancelFunc
 }
@@ -79,6 +83,7 @@ type receiverJSON struct {
 	Mode    string         `json:"mode"`
 	Rate    int            `json:"msps,omitempty"`
 	Analog  int            `json:"analog_msps"`
+	Digital video  int            `json:"digital_msps"`
 	Note    string         `json:"note,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Since   time.Time      `json:"since"`
@@ -91,7 +96,7 @@ func newReceiver(id string, bus int, port string, fake bool, channel string) *re
 	if fake && strings.ContainsAny(id[len(id)-1:], "02468") {
 		engine = "digital"
 	}
-	return &receiver{ID: id, Bus: bus, Port: port, Fake: fake, engine: engine, channel: channel, analogMSPS: 10, state: "starting", since: time.Now(), restart: make(chan struct{}, 1)}
+	return &receiver{ID: id, Bus: bus, Port: port, Fake: fake, engine: engine, channel: channel, analogMSPS: 10, digitalMSPS: 40, state: "starting", since: time.Now(), restart: make(chan struct{}, 1)}
 }
 
 func (r *receiver) snapshot() receiverJSON {
@@ -109,9 +114,9 @@ func (r *receiver) snapshot() receiverJSON {
 	case "analog":
 		rate = 20
 	case "digital":
-		rate = 40
+		rate = r.digitalMSPS
 	}
-	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Analog: r.analogMSPS, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
+	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Analog: r.analogMSPS, digital video: r.digitalMSPS, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
 }
 
 func (r *receiver) setState(s, err string) {
@@ -155,9 +160,41 @@ func (r *receiver) setAnalogRate(msps int) error {
 		return nil
 	}
 	r.analogMSPS = msps
-	end := r.endRun
 	r.mu.Unlock()
 	log.Printf("%s: analog video at %d MS/s; restarting", r.ID, msps)
+	r.restartRun()
+	return nil
+}
+
+var errNoUSBRoom = errors.New("this USB bus has no room for another 40 MS/s digital video stream")
+
+// setDigitalRate restarts this receiver's pipeline with wvrx-iq's digital video mode at msps (20 or 40). Moving a receiver
+// that is decoding digital video to 40 needs room in its bus's USB budget.
+func (r *receiver) setDigitalRate(msps int) error {
+	if msps != 20 && msps != 40 {
+		return fmt.Errorf("Digital video rate %d: want 20 or 40", msps)
+	}
+	r.mu.Lock()
+	if msps == r.digitalMSPS {
+		r.mu.Unlock()
+		return nil
+	}
+	if msps == 40 && r.rate == "digital" && !r.usb.room(r) {
+		r.mu.Unlock()
+		return errNoUSBRoom
+	}
+	r.digitalMSPS = msps
+	r.mu.Unlock()
+	log.Printf("%s: digital video at %d MS/s; restarting", r.ID, msps)
+	r.restartRun()
+	return nil
+}
+
+// restartRun ends the running pipeline so run starts it again at once with the receiver's current settings.
+func (r *receiver) restartRun() {
+	r.mu.Lock()
+	end := r.endRun
+	r.mu.Unlock()
 	select {
 	case r.restart <- struct{}{}:
 	default:
@@ -165,7 +202,6 @@ func (r *receiver) setAnalogRate(msps int) error {
 	if end != nil {
 		end()
 	}
-	return nil
 }
 
 // run keeps the pipeline going until ctx ends, restarting it with a growing pause when it fails.
@@ -258,8 +294,8 @@ func (r *receiver) switchRate(want string) {
 	if r.stdin == nil {
 		return
 	}
-	if want == "digital" && !r.usb.take(r) {
-		r.note = "Digital video found; this USB bus has no room for another 40 MS/s stream"
+	if want == "digital" && r.digitalMSPS == 40 && !r.usb.take(r) {
+		r.note = "Digital video found; " + errNoUSBRoom.Error()
 		return
 	}
 	if want != "digital" {
@@ -308,7 +344,7 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r.mu.Lock()
-	ch, analog := r.channel, r.analogMSPS
+	ch, analog, digital := r.channel, r.analogMSPS, strconv.Itoa(r.digitalMSPS)
 	r.endRun = cancel
 	r.mu.Unlock()
 	defer func() {
@@ -316,13 +352,14 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 		r.endRun = nil
 		r.mu.Unlock()
 	}()
-	iq := command(ctx, cfg.IQ, append([]string{"--bus", strconv.Itoa(r.Bus), "--port", r.Port, "--freq", ch}, cfg.DigitalArgs...)...)
+	args := append([]string{cfg.IQ, "--bus", strconv.Itoa(r.Bus), "--port", r.Port, "--freq", ch, "--digital-rate", digital}, cfg.DigitalArgs...)
 	if cfg.Replay != nil {
-		iq = command(ctx, cfg.Replay[0], cfg.Replay[1:]...)
+		args = append(append([]string{}, cfg.Replay...), "--digital-rate", digital)
 	}
+	iq := command(ctx, args[0], args[1:]...)
 	live := command(ctx, cfg.Live)
 	for _, c := range []*exec.Cmd{iq, live} {
-		c.Env = append(os.Environ(), "WVRX_QOS="+cfg.QoS, "WVRX_DIGITAL_RATE="+cfg.DigitalRate, "WVRX_VIDEO_RATE="+strconv.Itoa(analog))
+		c.Env = append(os.Environ(), "WVRX_QOS="+cfg.QoS, "WVRX_DIGITAL_RATE="+digital, "WVRX_VIDEO_RATE="+strconv.Itoa(analog))
 	}
 	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", fmt.Sprintf("%dx%d", videoWidth, videoHeight), "-framerate", strconv.Itoa(videoRate), "-i", "pipe:0")
 

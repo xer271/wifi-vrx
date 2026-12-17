@@ -36,6 +36,25 @@ func (b *usbBudget) take(r *receiver) bool {
 	return true
 }
 
+// room reports whether take would succeed, without taking.
+func (b *usbBudget) room(r *receiver) bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.on[r] {
+		return true
+	}
+	n := 0
+	for o := range b.on {
+		if o.Bus == r.Bus {
+			n++
+		}
+	}
+	return n < b.max
+}
+
 func (b *usbBudget) give(r *receiver) {
 	if b == nil {
 		return

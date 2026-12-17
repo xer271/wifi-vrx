@@ -84,8 +84,8 @@ async function tune(id, channel) {
   refresh();
 }
 
-async function setAnalogRate(id, msps) {
-  const res = await fetch(`/api/receivers/${id}/analog-rate`, { method: 'PUT', body: JSON.stringify({ msps }) });
+async function setRate(id, which, msps) {
+  const res = await fetch(`/api/receivers/${id}/${which}-rate`, { method: 'PUT', body: JSON.stringify({ msps }) });
   if (!res.ok) alert((await res.json()).error);
   refresh();
 }
@@ -116,8 +116,10 @@ function card(rx) {
   const extra = el('span', 'extra');
   // Analog video after the discriminator at 10 or 20 MS/s; a change restarts this receiver.
   c.analog = el('button', 'copy');
-  c.analog.onclick = (e) => { e.stopPropagation(); setAnalogRate(rx.id, c.last.analog_msps === 20 ? 10 : 20); };
-  extra.append(c.mhz, c.mode, c.meta, c.analog, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
+  c.analog.onclick = (e) => { e.stopPropagation(); setRate(rx.id, 'analog', c.last.analog_msps === 20 ? 10 : 20); };
+  c.digital = el('button', 'copy');
+  c.digital.onclick = (e) => { e.stopPropagation(); setRate(rx.id, 'digital', c.last.digital_msps === 20 ? 40 : 20); };
+  extra.append(c.mhz, c.mode, c.meta, c.analog, c.digital, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
   info.append(el('span', 'id', rx.id), c.ch, c.pill, extra);
   const screen = el('div', 'screen');
   const video = el('div', 'video');
@@ -192,6 +194,8 @@ function draw(c, rx) {
   });
   c.analog.textContent = `video ${rx.analog_msps}`;
   c.analog.title = `Analog video at ${rx.analog_msps} MS/s; click to restart this receiver at ${rx.analog_msps === 20 ? 10 : 20}`;
+  c.digital.textContent = `digital ${rx.digital_msps}`;
+  c.digital.title = `Digital video I/Q at ${rx.digital_msps} MS/s (40 counts against the USB bus budget, 20 doesn't but loses the outer carriers); click to restart this receiver at ${rx.digital_msps === 20 ? 40 : 20}`;
   const facts = [];
   if (rx.live && rx.live.noise !== undefined) facts.push(`noise ${Number(rx.live.noise).toFixed(1)}`);
   if (rx.iq && rx.iq.gain !== undefined) facts.push(`gain ${rx.iq.gain} dB`);

@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -78,6 +79,28 @@ func (s *server) routes() http.Handler {
 			return
 		}
 		if err := rx.setAnalogRate(body.MSPS); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.view(r, rx))
+	})
+	mux.HandleFunc("PUT /api/receivers/{id}/digital-rate", func(w http.ResponseWriter, r *http.Request) {
+		rx := s.find(r.PathValue("id"))
+		if rx == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such receiver"})
+			return
+		}
+		var body struct {
+			MSPS int `json:"msps"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := rx.setDigitalRate(body.MSPS); errors.Is(err, errNoUSBRoom) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		} else if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
