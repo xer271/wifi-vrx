@@ -71,7 +71,7 @@ What it changes on the system, from `linux/`:
 - Fedora has only mips64 cross binutils, so it writes `mipsel-linux-gnu-{as,ld,objcopy}` wrappers for wifi-sdr into your user binary directory (`systemd-path user-binaries`), with mediamtx beside them.
 - `--open-firewall` opens the server's ports in firewalld: 8090, 8554, 1935 and 8889 TCP and 8189 UDP (WebRTC).
 
-Replug the adapters afterwards. On Linux the server encodes with x264 on the CPU (`-encoder x264`, the default there) instead of VideoToolbox.
+Replug the adapters afterwards. [On Linux](#on-linux) explains what these do, how to check them and how to undo them.
 
 ## Running
 
@@ -92,6 +92,41 @@ rake 'live[R4]'
 ```
 
 `ARGS` passes options to `wvrx-iq`, for example `ARGS='--rate 40'` or `ARGS='--gain 12'`. `rake -T` lists the other tasks. [docs/topics/analog.md](docs/topics/analog.md) covers the processing chain, the control commands and the status output.
+
+## On Linux
+
+The pipeline is the same on Linux as on the Mac: one `wvrx-iq | wvrx-live | ffmpeg` per adapter, mediamtx serving the streams, and `wvrx-server` running it all. The differences:
+
+- **Who owns the adapter.** On the Mac nothing else claims an RTL8812BU, but Linux has a driver for it, `rtw88_8822bu`, which loads its own firmware and runs the chip as a network card as soon as one is plugged in. wvrx-iq needs the chip as it powers up, so the setup script blacklists that driver (`linux/wifi-vrx-rtw88.conf`) and unloads it. After that, a freshly plugged adapter sits unclaimed until wvrx-iq opens it through libusb.
+- **USB 3.** A cold-plugged adapter comes up at USB 2. On the Mac and on Linux alike, wvrx-iq asks it to switch to USB 3 and finds it again at its new address. On Linux, rtw88 used to do that switch at probe; with rtw88 blacklisted, wvrx-iq does it.
+- **Permissions.** libusb opens devices through `/dev/bus/usb`, which is root-only by default. `linux/70-wifi-vrx.rules` makes the adapters (Realtek `0bda:b812` and the TP-Link `2357:0138`, `0115` and `012d` ids) readable and writable by the user at the desktop, through `uaccess`, and by the `wifi-vrx` group, for ssh and headless use.
+- **USB transfer memory.** Linux limits the memory in flight across all usbfs transfers to 16 MiB by default. With several adapters, a later one gets a short transfer ring, which drops banks under load. `linux/wifi-vrx-usbfs.conf` lifts the limit at every boot through systemd-tmpfiles.
+- **Encoding.** There is no VideoToolbox on Linux, so the server's `-encoder` defaults to `x264`: libx264 on the CPU, ultrafast and zerolatency, baseline, no B-frames, 1 s GOP. `-encoder videotoolbox` is the Mac default. Its CPU cost and latency on a Linux machine aren't measured yet.
+- **Scheduling.** `-qos` and `WVRX_QOS` choose a macOS QoS class; on Linux they do nothing.
+- **The digital video decoder** uses NEON for its IDCT on aarch64 (Apple silicon or ARM Linux) and plain arrays elsewhere. A test on aarch64 checks that the two give the same output to the bit. The plain version's speed isn't measured.
+- **wifi-sdr** is a Linux project to begin with. `patches/wifi-sdr-macos.patch` applies on both systems; its macOS-only part is fenced with `#ifdef __linux__`.
+- **The chip programs.** wifi-sdr assembles its on-chip MIPS programs with `mipsel-linux-gnu-as`, `-ld` and `-objcopy`. Fedora only packages the mips64 cross binutils, so the setup script writes three small wrappers that call them with `-32` and `-m elf32ltsmip`. Built that way, the programs are byte-identical to ones from the real mipsel tools (checked on Ubuntu, which has both).
+
+### Checking it
+
+```bash
+lsmod | grep rtw88_8822bu   # nothing: the driver is off
+lsusb -d 2357:              # the adapters (or -d 0bda:b812)
+target/iqsrc/wvrx-iq --list # the adapters wvrx-iq can see; it lists them without opening any
+id -nG                      # includes wifi-vrx (after logging in again)
+cat /sys/module/usbcore/parameters/usbfs_memory_mb   # 0: no cap
+```
+
+If `wvrx-iq` can't open an adapter, check the driver first: an adapter plugged in before the blacklist went in stays claimed until it is replugged.
+
+### Undoing it
+
+```bash
+sudo rm /etc/modprobe.d/wifi-vrx-rtw88.conf /etc/udev/rules.d/70-wifi-vrx.rules /etc/tmpfiles.d/wifi-vrx-usbfs.conf
+sudo udevadm control --reload
+```
+
+Then replug the adapters, or reboot so the usbfs limit returns to 16 MiB. `sudo groupdel wifi-vrx` removes the group. The mipsel wrappers and mediamtx are in `$(systemd-path user-binaries)`.
 
 ## Layout
 
