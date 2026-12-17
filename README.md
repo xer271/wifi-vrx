@@ -1,6 +1,6 @@
 # wifi-vrx
 
-An FPV video receiver for events, built from TP-Link Archer USB Wi-Fi adapters on a Mac. [wifi-sdr](https://github.com/snokvist/wifi-sdr) turns each RTL8812BU adapter into a raw I/Q source, and Rust decoders turn analog and digital video into pictures. A Go server runs one receiver per adapter and serves them as a web page and as RTSP for OBS.
+An FPV video receiver for events, built from TP-Link Archer USB Wi-Fi adapters on a Mac or a Fedora Linux machine. [wifi-sdr](https://github.com/snokvist/wifi-sdr) turns each RTL8812BU adapter into a raw I/Q source, and Rust decoders turn analog and digital video into pictures. A Go server runs one receiver per adapter and serves them as a web page and as RTSP for OBS.
 
 Status: live analog NTSC works at 20 MS/s, on several adapters through the server. The digital video decoder works on recorded captures and has not yet run live.
 
@@ -31,7 +31,7 @@ flowchart LR
 
 ## Hardware
 
-- A Mac with USB 3 (developed on an M4 MacBook Air).
+- A Mac with USB 3 (developed on an M4 MacBook Air), or a Fedora Linux machine with USB 3 (x86_64 or aarch64; not yet tried with adapters).
 - TP-Link Archer T3U, T3U Plus or T4U v3 (all RTL8812BU). The older RTL8812AU models do not work.
 - For more than one adapter, a USB 3.2 Gen 2 (10 Gb/s) hub: it carries four adapters at 20 MS/s (analog) or two at 40 MS/s (digital video).
 
@@ -54,6 +54,24 @@ rake build iq
 ```
 
 builds the Rust tools into `target/release` and `wvrx-iq` into `target/iqsrc`. The first `iq` build fetches wifi-sdr and applies `patches/wifi-sdr-macos.patch`.
+
+### Fedora Linux
+
+```bash
+script/setup-fedora.sh
+```
+
+installs and builds everything, using sudo where it needs root: the build packages, RPM Fusion's ffmpeg (Fedora's own `ffmpeg-free` has no libx264), mise and the toolchains in `mise.toml`, the latest mediamtx, and USB access to the adapters. It is safe to run again. `--dry-run` prints what it would do; `--help` lists the options.
+
+What it changes on the system, from `linux/`:
+
+- `/etc/udev/rules.d/70-wifi-vrx.rules`: the logged-in user and the `wifi-vrx` group (which it adds you to) can open the adapters without root.
+- `/etc/modprobe.d/wifi-vrx-rtw88.conf`: blacklists the kernel's `rtw88_8822bu` driver, which otherwise claims each adapter as it is plugged in. An RTL8812BU dongle then no longer works as a network card; `--keep-rtw88` skips this.
+- `/etc/tmpfiles.d/wifi-vrx-usbfs.conf`: lifts usbfs's 16 MiB cap on in-flight USB transfers, shared by all the adapters.
+- Fedora has only mips64 cross binutils, so it writes `mipsel-linux-gnu-{as,ld,objcopy}` wrappers for wifi-sdr into your user binary directory (`systemd-path user-binaries`), with mediamtx beside them.
+- `--open-firewall` opens the server's ports in firewalld: 8090, 8554, 1935 and 8889 TCP and 8189 UDP (WebRTC).
+
+Replug the adapters afterwards. On Linux the server encodes with x264 on the CPU (`-encoder x264`, the default there) instead of VideoToolbox.
 
 ## Running
 
@@ -82,6 +100,7 @@ rake 'live[R4]'
 - `server/`: `wvrx-server`, the Go control server and its web page.
 - `decoder/`: the Rust decoders and tools (`wvrx-live`, `wvrx-analog`, `wvrx-replay`, `wvrx-iq-replay`).
 - `patches/`: macOS patches for wifi-sdr.
+- `script/`, `linux/`: Fedora setup and the system files it installs.
 - `docs/`: the plan, topics, experiment notes and a ledger of what was tried. Start at [docs/INDEX.md](docs/INDEX.md).
 
 ## Licence

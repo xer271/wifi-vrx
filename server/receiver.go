@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,8 @@ type config struct {
 	IQ, Live, FFmpeg string
 	RTSPPort         int
 	Bitrate          string
+	// Encoder is the H.264 encoder ffmpeg uses: videotoolbox (macOS) or x264 (CPU, anywhere).
+	Encoder string
 	// QoS goes to wvrx-iq and wvrx-live as WVRX_QOS.
 	QoS string
 	// DigitalArgs go to wvrx-iq: the digital video centre offset and level, to tune on the Wi-Fi adapter.
@@ -34,7 +37,7 @@ type config struct {
 const videoWidth, videoHeight, videoRate = 1280, 720, 60
 
 // receiver is one adapter (or a fake) and the pipeline that turns it into an RTSP stream:
-// wvrx-iq | wvrx-live | ffmpeg (VideoToolbox H.264) -> mediamtx.
+// wvrx-iq | wvrx-live | ffmpeg (H.264: VideoToolbox on macOS, x264 elsewhere) -> mediamtx.
 type receiver struct {
 	ID   string
 	Bus  int
@@ -215,11 +218,38 @@ func command(ctx context.Context, name string, args ...string) *exec.Cmd {
 
 func (r *receiver) encoder(ctx context.Context, cfg config, input ...string) *exec.Cmd {
 	args := append([]string{"-hide_banner", "-loglevel", "error", "-nostdin"}, input...)
-	args = append(args,
-		"-vf", "format=nv12",
-		"-c:v", "h264_videotoolbox", "-realtime", "1", "-prio_speed", "1", "-flags", "+low_delay", "-profile:v", "baseline", "-b:v", cfg.Bitrate, "-g", "60", "-bf", "0",
-		"-f", "rtsp", "-rtsp_transport", "tcp", fmt.Sprintf("rtsp://127.0.0.1:%d/%s", cfg.RTSPPort, r.ID))
+	args = append(args, encoderArgs(cfg.Encoder, cfg.Bitrate)...)
+	args = append(args, "-f", "rtsp", "-rtsp_transport", "tcp", fmt.Sprintf("rtsp://127.0.0.1:%d/%s", cfg.RTSPPort, r.ID))
 	return command(ctx, cfg.FFmpeg, args...)
+}
+
+// encoders are the H.264 encoders the server knows, each low-latency: baseline, no B-frames, a 1 s GOP.
+var encoders = map[string]func(bitrate string) []string{
+	"videotoolbox": func(b string) []string {
+		return []string{"-vf", "format=nv12",
+			"-c:v", "h264_videotoolbox", "-realtime", "1", "-prio_speed", "1", "-flags", "+low_delay", "-profile:v", "baseline", "-b:v", b, "-g", "60", "-bf", "0"}
+	},
+	// x264 on the CPU, for Linux: ultrafast with zerolatency (no lookahead, no frame threads' delay), one frame
+	// of VBV so the rate holds per frame.
+	"x264": func(b string) []string {
+		return []string{"-pix_fmt", "yuv420p",
+			"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-b:v", b, "-maxrate", b, "-bufsize", b, "-g", "60", "-bf", "0"}
+	},
+}
+
+// defaultEncoder is VideoToolbox on macOS and x264 everywhere else.
+func defaultEncoder() string {
+	if runtime.GOOS == "darwin" {
+		return "videotoolbox"
+	}
+	return "x264"
+}
+
+func encoderArgs(name, bitrate string) []string {
+	if f, ok := encoders[name]; ok {
+		return f(bitrate)
+	}
+	return encoders[defaultEncoder()](bitrate)
 }
 
 // switchRate tells wvrx-iq to change rate for the mode wvrx-live wants, if the bus's USB budget allows 40 MS/s.

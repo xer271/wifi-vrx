@@ -26,10 +26,12 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <mach-o/dyld.h>
 #include <poll.h>
-#include <pthread/qos.h>
 #include <sys/wait.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <pthread/qos.h>
+#endif
 #include <unistd.h>
 #include <vector>
 
@@ -212,9 +214,17 @@ std::vector<Adapter> adapters() {
 // CoreFoundation (which libusb has already used here) after a bare fork.
 Usb3Switch switch_usb3(int bus, const std::string &port, std::string &why) {
   char self[4096];
-  uint32_t size = sizeof self;
   int fd[2];
-  if (_NSGetExecutablePath(self, &size) != 0 || pipe(fd) != 0)
+#ifdef __APPLE__
+  uint32_t size = sizeof self;
+  const bool found = _NSGetExecutablePath(self, &size) == 0;
+#else
+  const ssize_t len = readlink("/proc/self/exe", self, sizeof self - 1);
+  const bool found = len > 0;
+  if (found)
+    self[len] = 0;
+#endif
+  if (!found || pipe(fd) != 0)
     return Usb3Switch::Failed;
   const std::string bus_s = std::to_string(bus);
   const pid_t pid = fork();
@@ -277,6 +287,10 @@ bool pick(int &bus, std::string &port) {
 } // namespace
 
 // QoS class from WVRX_QOS (interactive by default, default, utility, background); later threads inherit it.
+// macOS only: Linux has no QoS classes, and its scheduler keeps the process on the cores it chooses.
+#ifndef __APPLE__
+static void set_qos() {}
+#else
 static void set_qos() {
   const char *e = std::getenv("WVRX_QOS");
   const std::string q = e ? e : "";
@@ -291,6 +305,7 @@ static void set_qos() {
     return;
   pthread_set_qos_class_self_np(c, 0);
 }
+#endif
 
 int main(int argc, char **argv) {
   std::signal(SIGPIPE, SIG_IGN);

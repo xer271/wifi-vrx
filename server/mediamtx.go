@@ -42,7 +42,7 @@ paths:
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 3 * time.Second
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("mediamtx: %v (brew bundle installs it)", err)
+		return nil, fmt.Errorf("mediamtx: %v (brew bundle installs it on macOS, script/setup-fedora.sh on Fedora)", err)
 	}
 	return cmd, nil
 }

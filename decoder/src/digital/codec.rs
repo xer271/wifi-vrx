@@ -1,7 +1,6 @@
 //! Digital video block codec: slots in, YCbCr planes out. A port of digitalrx's codec.c, full size only.
 
 use super::modes::Mode;
-use std::arch::aarch64::*;
 
 const HEADER_SLOTS: usize = 11;
 
@@ -177,68 +176,142 @@ fn chroma_coeffs(r: &mut Bits, x: &mut Block) {
 const CB: u32 = 13;
 const P1: u32 = 2;
 
-/// Eight lanes of i32 in two NEON registers, one lane per column (first pass) or row (second pass); LLVM won't
-/// vectorise the plain-array version.
-#[derive(Clone, Copy)]
-struct V(int32x4_t, int32x4_t);
+/// The IDCT's lanes: NEON on aarch64 (Apple silicon, ARM Linux), plain arrays elsewhere (x86_64 Linux), with the
+/// same integer results.
+#[cfg(target_arch = "aarch64")]
+use neon::{V, store, transpose};
+#[cfg(not(target_arch = "aarch64"))]
+use scalar::{V, store, transpose};
 
-impl std::ops::Add for V {
-    type Output = V;
-    #[inline(always)]
-    fn add(self, o: V) -> V {
-        unsafe { V(vaddq_s32(self.0, o.0), vaddq_s32(self.1, o.1)) }
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::*;
+
+    /// Eight lanes of i32 in two NEON registers, one lane per column (first pass) or row (second pass); LLVM won't
+    /// vectorise the plain-array version.
+    #[derive(Clone, Copy)]
+    pub struct V(int32x4_t, int32x4_t);
+
+    impl std::ops::Add for V {
+        type Output = V;
+        #[inline(always)]
+        fn add(self, o: V) -> V {
+            unsafe { V(vaddq_s32(self.0, o.0), vaddq_s32(self.1, o.1)) }
+        }
     }
-}
-impl std::ops::Sub for V {
-    type Output = V;
-    #[inline(always)]
-    fn sub(self, o: V) -> V {
-        unsafe { V(vsubq_s32(self.0, o.0), vsubq_s32(self.1, o.1)) }
+    impl std::ops::Sub for V {
+        type Output = V;
+        #[inline(always)]
+        fn sub(self, o: V) -> V {
+            unsafe { V(vsubq_s32(self.0, o.0), vsubq_s32(self.1, o.1)) }
+        }
     }
-}
-impl std::ops::Mul<i32> for V {
-    type Output = V;
-    #[inline(always)]
-    fn mul(self, c: i32) -> V {
-        unsafe { V(vmulq_n_s32(self.0, c), vmulq_n_s32(self.1, c)) }
+    impl std::ops::Mul<i32> for V {
+        type Output = V;
+        #[inline(always)]
+        fn mul(self, c: i32) -> V {
+            unsafe { V(vmulq_n_s32(self.0, c), vmulq_n_s32(self.1, c)) }
+        }
     }
-}
-impl V {
-    #[inline(always)]
-    fn load(r: &[i32; 8]) -> V {
-        unsafe { V(vld1q_s32(r.as_ptr()), vld1q_s32(r.as_ptr().add(4))) }
+    impl V {
+        #[inline(always)]
+        pub fn load(r: &[i32; 8]) -> V {
+            unsafe { V(vld1q_s32(r.as_ptr()), vld1q_s32(r.as_ptr().add(4))) }
+        }
+        /// descale(x, N): add half, shift right arithmetic.
+        #[inline(always)]
+        pub fn rshr<const N: i32>(self) -> V {
+            unsafe { V(vrshrq_n_s32::<N>(self.0), vrshrq_n_s32::<N>(self.1)) }
+        }
     }
-    /// descale(x, N): add half, shift right arithmetic.
+
     #[inline(always)]
-    fn rshr<const N: i32>(self) -> V {
-        unsafe { V(vrshrq_n_s32::<N>(self.0), vrshrq_n_s32::<N>(self.1)) }
+    unsafe fn t4(a: int32x4_t, b: int32x4_t, c: int32x4_t, d: int32x4_t) -> [int32x4_t; 4] {
+        unsafe {
+            let (ab0, ab1) = (vtrn1q_s32(a, b), vtrn2q_s32(a, b));
+            let (cd0, cd1) = (vtrn1q_s32(c, d), vtrn2q_s32(c, d));
+            let f = |x: int32x4_t| vreinterpretq_s64_s32(x);
+            let g = |x: int64x2_t| vreinterpretq_s32_s64(x);
+            [
+                g(vtrn1q_s64(f(ab0), f(cd0))),
+                g(vtrn1q_s64(f(ab1), f(cd1))),
+                g(vtrn2q_s64(f(ab0), f(cd0))),
+                g(vtrn2q_s64(f(ab1), f(cd1))),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    pub fn transpose(m: [V; 8]) -> [V; 8] {
+        unsafe {
+            let a = t4(m[0].0, m[1].0, m[2].0, m[3].0);
+            let b = t4(m[0].1, m[1].1, m[2].1, m[3].1);
+            let c = t4(m[4].0, m[5].0, m[6].0, m[7].0);
+            let d = t4(m[4].1, m[5].1, m[6].1, m[7].1);
+            [V(a[0], c[0]), V(a[1], c[1]), V(a[2], c[2]), V(a[3], c[3]), V(b[0], d[0]), V(b[1], d[1]), V(b[2], d[2]), V(b[3], d[3])]
+        }
+    }
+
+    /// Adds the bias to each lane, narrows to i16 and writes the eight.
+    #[inline(always)]
+    pub fn store(v: V, bias: i32, out: &mut [i16]) {
+        unsafe {
+            let b = vdupq_n_s32(bias);
+            let r = vcombine_s16(vmovn_s32(vaddq_s32(v.0, b)), vmovn_s32(vaddq_s32(v.1, b)));
+            vst1q_s16(out[..8].as_mut_ptr(), r);
+        }
     }
 }
 
-#[inline(always)]
-unsafe fn t4(a: int32x4_t, b: int32x4_t, c: int32x4_t, d: int32x4_t) -> [int32x4_t; 4] {
-    unsafe {
-        let (ab0, ab1) = (vtrn1q_s32(a, b), vtrn2q_s32(a, b));
-        let (cd0, cd1) = (vtrn1q_s32(c, d), vtrn2q_s32(c, d));
-        let f = |x: int32x4_t| vreinterpretq_s64_s32(x);
-        let g = |x: int64x2_t| vreinterpretq_s32_s64(x);
-        [
-            g(vtrn1q_s64(f(ab0), f(cd0))),
-            g(vtrn1q_s64(f(ab1), f(cd1))),
-            g(vtrn2q_s64(f(ab0), f(cd0))),
-            g(vtrn2q_s64(f(ab1), f(cd1))),
-        ]
-    }
-}
+/// The same lanes as eight plain i32s, wrapping as NEON does; the rounding shift is computed wide, as vrshrq is.
+#[cfg(any(not(target_arch = "aarch64"), test))]
+mod scalar {
+    #[derive(Clone, Copy)]
+    pub struct V(pub [i32; 8]);
 
-#[inline(always)]
-fn transpose(m: [V; 8]) -> [V; 8] {
-    unsafe {
-        let a = t4(m[0].0, m[1].0, m[2].0, m[3].0);
-        let b = t4(m[0].1, m[1].1, m[2].1, m[3].1);
-        let c = t4(m[4].0, m[5].0, m[6].0, m[7].0);
-        let d = t4(m[4].1, m[5].1, m[6].1, m[7].1);
-        [V(a[0], c[0]), V(a[1], c[1]), V(a[2], c[2]), V(a[3], c[3]), V(b[0], d[0]), V(b[1], d[1]), V(b[2], d[2]), V(b[3], d[3])]
+    impl std::ops::Add for V {
+        type Output = V;
+        #[inline(always)]
+        fn add(self, o: V) -> V {
+            V(std::array::from_fn(|k| self.0[k].wrapping_add(o.0[k])))
+        }
+    }
+    impl std::ops::Sub for V {
+        type Output = V;
+        #[inline(always)]
+        fn sub(self, o: V) -> V {
+            V(std::array::from_fn(|k| self.0[k].wrapping_sub(o.0[k])))
+        }
+    }
+    impl std::ops::Mul<i32> for V {
+        type Output = V;
+        #[inline(always)]
+        fn mul(self, c: i32) -> V {
+            V(self.0.map(|x| x.wrapping_mul(c)))
+        }
+    }
+    impl V {
+        #[inline(always)]
+        pub fn load(r: &[i32; 8]) -> V {
+            V(*r)
+        }
+        /// descale(x, N): add half, shift right arithmetic.
+        #[inline(always)]
+        pub fn rshr<const N: i32>(self) -> V {
+            V(self.0.map(|x| ((x as i64 + (1i64 << (N - 1))) >> N) as i32))
+        }
+    }
+
+    #[inline(always)]
+    pub fn transpose(m: [V; 8]) -> [V; 8] {
+        std::array::from_fn(|r| V(std::array::from_fn(|c| m[c].0[r])))
+    }
+
+    #[inline(always)]
+    pub fn store(v: V, bias: i32, out: &mut [i16]) {
+        for k in 0..8 {
+            out[k] = v.0[k].wrapping_add(bias) as i16;
+        }
     }
 }
 
@@ -269,13 +342,8 @@ fn idct_1d<T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std
 fn idct(x: &Block, out: &mut [i16], stride: usize, bias: i32) {
     let ws = idct_1d(std::array::from_fn(|r| V::load(&x[r]))).map(|v| v.rshr::<{ (CB - P1) as i32 }>());
     let o = transpose(idct_1d(transpose(ws)));
-    unsafe {
-        let b = vdupq_n_s32(bias);
-        for y in 0..8 {
-            let v = o[y].rshr::<{ (CB + P1 + 5) as i32 }>();
-            let r = vcombine_s16(vmovn_s32(vaddq_s32(v.0, b)), vmovn_s32(vaddq_s32(v.1, b)));
-            vst1q_s16(out[y * stride..y * stride + 8].as_mut_ptr(), r);
-        }
+    for y in 0..8 {
+        store(o[y].rshr::<{ (CB + P1 + 5) as i32 }>(), bias, &mut out[y * stride..y * stride + 8]);
     }
 }
 
@@ -376,6 +444,43 @@ pub fn row_rgb(y: &[i16], cb: &[i16], cr: &[i16], coded: usize, rgb: &mut [u8], 
         }
         for ch in 0..3 {
             rgb[3 * i + ch] = out[ch] as u8;
+        }
+    }
+}
+
+/// The NEON IDCT and the plain one must agree to the bit, or Linux x86_64 and the Mac decode differently.
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_matches_scalar {
+    use super::*;
+
+    fn idct_scalar(x: &Block, out: &mut [i16], stride: usize, bias: i32) {
+        use scalar::{V, store, transpose};
+        let ws = idct_1d(std::array::from_fn(|r| V::load(&x[r]))).map(|v| v.rshr::<{ (CB - P1) as i32 }>());
+        let o = transpose(idct_1d(transpose(ws)));
+        for y in 0..8 {
+            store(o[y].rshr::<{ (CB + P1 + 5) as i32 }>(), bias, &mut out[y * stride..y * stride + 8]);
+        }
+    }
+
+    #[test]
+    fn random_blocks() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in 0..20_000 {
+            // Mostly coefficients in a decoder's range, and some at the extremes so the wrapping paths are covered.
+            let span = if n % 10 == 0 { 1u64 << 31 } else { 1 << 13 };
+            let mut coef = || ((next() % (2 * span)) as i64 - span as i64) as i32;
+            let x: Block = std::array::from_fn(|_| std::array::from_fn(|_| coef()));
+            let bias = (next() % 512) as i32 - 128;
+            let (mut a, mut b) = ([0i16; 64], [0i16; 64]);
+            idct(&x, &mut a, 8, bias);
+            idct_scalar(&x, &mut b, 8, bias);
+            assert_eq!(a, b, "block {n}: {x:?}");
         }
     }
 }

@@ -1,0 +1,8 @@
+# wifi-vrx: let the logged-in user (uaccess) and the wifi-vrx group open the RTL8812BU adapters with libusb.
+# Numbered before 73-seat-late.rules, where uaccess becomes an ACL; a later rule never gets it.
+# script/setup-fedora.sh installs it; by hand: copy to /etc/udev/rules.d, `udevadm control --reload`, replug.
+# Realtek's own id, then the TP-Link T3U Plus, T4U v3 and T3U (wifi-sdr's alias table, src/session.h).
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="b812", TAG+="uaccess", MODE="0660", GROUP="wifi-vrx"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2357", ATTRS{idProduct}=="0138", TAG+="uaccess", MODE="0660", GROUP="wifi-vrx"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2357", ATTRS{idProduct}=="0115", TAG+="uaccess", MODE="0660", GROUP="wifi-vrx"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2357", ATTRS{idProduct}=="012d", TAG+="uaccess", MODE="0660", GROUP="wifi-vrx"

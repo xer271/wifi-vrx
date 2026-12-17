@@ -9,6 +9,7 @@ An event FPV video receiver built from TP-Link RTL8812BU USB Wi-Fi adapters on a
 - `rotorhazard/`: a RotorHazard VRx control plugin that drives the server's API.
 - `iqsrc/`: `wvrx-iq`, the adapter's I/Q source on stdout, built against wifi-sdr (GPL-2.0, separate process).
 - `patches/`: macOS patches for wifi-sdr and kepyur.
+- `script/setup-fedora.sh`, `linux/`: Fedora setup and the udev, modprobe and tmpfiles files it installs.
 - `docs/`: knowledge. Start at `docs/INDEX.md`.
 
 ## Before you work
@@ -42,4 +43,4 @@ All three go in the same commit as the code. A current hardware result beats an 
 
 ## Running things
 
-`rake -T` lists the tasks. `mise install` sets up tool versions, `brew bundle` the Homebrew dependencies.
+`rake -T` lists the tasks. `mise install` sets up tool versions, `brew bundle` the Homebrew dependencies. On Fedora, `script/setup-fedora.sh` does both and the system setup.
