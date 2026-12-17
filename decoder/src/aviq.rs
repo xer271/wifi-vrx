@@ -1,6 +1,7 @@
 //! The byte stream wvrx-iq writes: frames of a 40-byte header and int16 I, Q samples (12-bit values).
 
 use num_complex::Complex32 as C32;
+use std::f64::consts::PI;
 use std::io::{self, Read, Write};
 
 pub const MAGIC: &[u8; 4] = b"AVIQ";
@@ -76,6 +77,84 @@ pub fn write_frame(w: &mut impl Write, h: &Header, iq: &[C32]) -> io::Result<()>
     w.write_all(&b)
 }
 
+/// Mixes the requested frequency to 0 Hz: a rotating phasor, renormalised each block.
+pub struct Nco {
+    pub hz: f64,
+    pub fs: f64,
+    rot: C32,
+}
+
+impl Nco {
+    pub fn new(hz: f64, fs: f64) -> Self {
+        Nco { hz, fs, rot: C32::new(1.0, 0.0) }
+    }
+
+    /// x[k] = (x[k] - dc) e^(-jωk), continuing the phase from the last call.
+    pub fn mix(&mut self, x: &mut [C32], dc: C32) {
+        if self.hz == 0.0 {
+            x.iter_mut().for_each(|v| *v -= dc);
+            return;
+        }
+        let w = -2.0 * PI * self.hz / self.fs;
+        let step = C32::new(w.cos() as f32, w.sin() as f32);
+        // Eight phasors a sample apart, each advanced by eight samples: independent multiplies that vectorise.
+        let mut r = [C32::new(0.0, 0.0); 8];
+        r[0] = self.rot;
+        for k in 1..8 {
+            r[k] = r[k - 1] * step;
+        }
+        let step8 = r[7] * step / self.rot;
+        let mut chunks = x.chunks_exact_mut(8);
+        for c in &mut chunks {
+            for k in 0..8 {
+                c[k] = (c[k] - dc) * r[k];
+                r[k] *= step8;
+            }
+        }
+        let mut next = r[0];
+        for (k, v) in chunks.into_remainder().iter_mut().enumerate() {
+            *v = (*v - dc) * r[k];
+            next = r[k] * step;
+        }
+        self.rot = next / next.norm();
+    }
+}
+
+/// wvrx-iq's frames brought to 0 Hz, the same for live and offline decoding: the adapter's own DC offset (about 12
+/// counts, a running mean over frames) taken out, then a mix by -shift_hz with the phase carried from frame to frame
+/// and restarted with each new generation. Without the DC step, an empty channel's DC would become a steady tone
+/// after the mix, which analog reads as a constant dark level instead of snow.
+pub struct Baseband {
+    nco: Nco,
+    dc: C32,
+    generation: Option<u32>,
+}
+
+impl Default for Baseband {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Baseband {
+    pub fn new() -> Self {
+        Baseband { nco: Nco::new(0.0, 20e6), dc: C32::new(0.0, 0.0), generation: None }
+    }
+
+    pub fn push(&mut self, h: &Header, iq: &mut [C32]) {
+        if self.generation != Some(h.generation) {
+            self.generation = Some(h.generation);
+            self.nco = Nco::new(h.shift_hz, h.fs);
+        }
+        if !iq.is_empty() {
+            let mean = iq.iter().sum::<C32>() / iq.len() as f32;
+            self.dc += (mean - self.dc) * 0.05;
+        }
+        self.nco.hz = h.shift_hz;
+        self.nco.mix(iq, self.dc);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +168,30 @@ mod tests {
         let (mut got, mut raw) = (vec![], vec![]);
         assert_eq!(read_frame(&mut &b[..], &mut got, &mut raw).unwrap(), Some(h));
         assert_eq!(got, iq);
+    }
+
+    #[test]
+    fn baseband_mixes_shift_to_zero() {
+        // A tone at shift_hz (the requested frequency less the hardware centre) lands on 0 Hz.
+        let (fs, shift) = (40e6, 3e6);
+        let n = 4096;
+        let tone: Vec<C32> = (0..n)
+            .map(|k| {
+                let p = 2.0 * std::f64::consts::PI * shift * k as f64 / fs;
+                C32::new(100.0 * p.cos() as f32, 100.0 * p.sin() as f32)
+            })
+            .collect();
+        let mut bb = Baseband::new();
+        let mut out = vec![];
+        for (i, c) in tone.chunks(1000).enumerate() {
+            let h = Header { samples: c.len() as u32, seq: i as u64, fs, shift_hz: shift, ..Default::default() };
+            let mut x = c.to_vec();
+            bb.push(&h, &mut x);
+            out.extend(x);
+        }
+        // Constant phase across frame boundaries, less the small DC estimate.
+        let mean = out.iter().sum::<C32>() / n as f32;
+        assert!((mean.norm() - 100.0).abs() < 5.0, "{mean}");
+        assert!(out.iter().all(|v| (v - mean).norm() < 5.0));
     }
 }

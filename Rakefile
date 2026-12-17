@@ -54,6 +54,22 @@ task :live, [:channel] => %i[build iq] do |_, a|
   sh "#{IQ} --freq #{a.fetch(:channel, "R1")} #{ENV['ARGS']} | target/release/wvrx-live | #{FFPLAY.join(' ')}"
 end
 
+desc "Capture digital video I/Q at 40 MS/s, one short .aviq per centre offset: rake 'digitalcap[R1]' (OFFSETS=-6,-3,0,3,6 MHz, SECONDS=2, DIR=../reference-captures/wifi, ARGS for wvrx-iq)"
+task :digitalcap, [:channel] => :iq do |_, a|
+  ch = a.fetch(:channel) { abort "usage: rake 'digitalcap[R1]'" }
+  busy = `pgrep -fl 'wvrx-(iq|server|live)'`.strip
+  abort "an adapter may be in use; stop these first:\n#{busy}" unless busy.empty?
+  dir = ENV.fetch("DIR", File.expand_path("../reference-captures/wifi", __dir__))
+  mkdir_p dir, verbose: false
+  stamp = Time.now.strftime("%Y%m%d-%H%M%S")
+  ENV.fetch("OFFSETS", "-6,-3,0,3,6").split(",").each do |o|
+    base = "#{dir}/aviq-#{ch}-#{stamp}-o#{o}"
+    # no backlog limit: a recording keeps late banks that live video would skip
+    sh "#{IQ} --freq #{ch} --rate 40 --offset #{o} --max-backlog 0 --seconds #{ENV.fetch('SECONDS', '2')} #{ENV['ARGS']} " \
+       "> #{base}.aviq 2> #{base}.status.jsonl"
+  end
+end
+
 desc "Watch a capture as if live: rake replay[path/to/capture.bin]"
 task :replay, [:capture] => :build do |_, a|
   sh "target/release/wvrx-iq-replay #{a.fetch(:capture)} --loop | target/release/wvrx-live | #{FFPLAY.join(' ')}"

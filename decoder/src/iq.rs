@@ -27,10 +27,13 @@ pub fn parse_c5(bytes: &[u8]) -> Vec<C32> {
         .collect()
 }
 
-/// Every frame's samples, joined; headers (and so any drops or retunes) are ignored.
+/// Every frame's samples, joined, after the DC removal and mix by -shift_hz that wvrx-live applies, so the carrier
+/// sits at 0 Hz whatever centre offset the capture was tuned with. Drops and retunes are otherwise ignored.
 pub fn parse_aviq(mut bytes: &[u8]) -> io::Result<Vec<C32>> {
     let (mut all, mut iq, mut raw) = (vec![], vec![], vec![]);
-    while crate::aviq::read_frame(&mut bytes, &mut iq, &mut raw)?.is_some() {
+    let mut bb = crate::aviq::Baseband::new();
+    while let Some(h) = crate::aviq::read_frame(&mut bytes, &mut iq, &mut raw)? {
+        bb.push(&h, &mut iq);
         all.extend_from_slice(&iq);
     }
     Ok(all)

@@ -12,14 +12,13 @@ use wvrx::analog::{
     post::Post,
     video::{self, NTSC, Standard},
 };
-use wvrx::aviq::{Header, read_frame};
+use wvrx::aviq::{Baseband, Header, read_frame};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wvrx::canvas::{self, Canvas};
 use wvrx::digital::{self, detect::cp_score};
 use num_complex::Complex32 as C32;
-use std::f64::consts::PI;
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
@@ -33,45 +32,6 @@ const DIGITAL_GRACE: f64 = 2.0;
 const DIGITAL_LOST: f64 = 0.5;
 /// After digital video was asked for and never decoded, seconds before the detector may ask again.
 const DIGITAL_BACKOFF: f64 = 10.0;
-
-/// Mixes the requested frequency to 0 Hz: a rotating phasor, renormalised each block.
-struct Nco {
-    hz: f64,
-    fs: f64,
-    rot: C32,
-}
-
-impl Nco {
-    /// x[k] = (x[k] - dc) e^(-jωk), continuing the phase from the last call.
-    fn mix(&mut self, x: &mut [C32], dc: C32) {
-        if self.hz == 0.0 {
-            x.iter_mut().for_each(|v| *v -= dc);
-            return;
-        }
-        let w = -2.0 * PI * self.hz / self.fs;
-        let step = C32::new(w.cos() as f32, w.sin() as f32);
-        // Eight phasors a sample apart, each advanced by eight samples: independent multiplies that vectorise.
-        let mut r = [C32::new(0.0, 0.0); 8];
-        r[0] = self.rot;
-        for k in 1..8 {
-            r[k] = r[k - 1] * step;
-        }
-        let step8 = r[7] * step / self.rot;
-        let mut chunks = x.chunks_exact_mut(8);
-        for c in &mut chunks {
-            for k in 0..8 {
-                c[k] = (c[k] - dc) * r[k];
-                r[k] *= step8;
-            }
-        }
-        let mut next = r[0];
-        for (k, v) in chunks.into_remainder().iter_mut().enumerate() {
-            *v = (*v - dc) * r[k];
-            next = r[k] * step;
-        }
-        self.rot = next / next.norm();
-    }
-}
 
 struct Analog {
     dec: video::Decoder,
@@ -105,10 +65,7 @@ fn front_end(tx: SyncSender<Block>, free: Receiver<Block>, analog: Arc<AtomicBoo
     let mut stdin = std::io::stdin().lock();
     let (mut raw, mut z) = (vec![], vec![]);
     let (mut hb, mut dm) = (Halfband::new(), Demod::new());
-    let mut nco = Nco { hz: 0.0, fs: 20e6, rot: C32::new(1.0, 0.0) };
-    // The adapter's own DC offset, about 12 counts: without a signal it outweighs the noise, and after the NCO it is
-    // a steady tone the discriminator reads as a constant dark level instead of snow.
-    let mut dc = C32::new(0.0, 0.0);
+    let mut bb = Baseband::new();
     let mut generation = None;
     loop {
         let mut b = free.try_recv().unwrap_or_else(|_| Block { h: Header::default(), iq: vec![], f: vec![], cpu: Duration::ZERO });
@@ -124,14 +81,8 @@ fn front_end(tx: SyncSender<Block>, free: Receiver<Block>, analog: Arc<AtomicBoo
         if generation != Some(h.generation) {
             generation = Some(h.generation);
             (hb, dm) = (Halfband::new(), Demod::new());
-            nco = Nco { hz: h.shift_hz, fs: h.fs, rot: C32::new(1.0, 0.0) };
         }
-        if !b.iq.is_empty() {
-            let mean = b.iq.iter().sum::<C32>() / b.iq.len() as f32;
-            dc += (mean - dc) * 0.05;
-        }
-        nco.hz = h.shift_hz;
-        nco.mix(&mut b.iq, dc);
+        bb.push(&h, &mut b.iq);
         b.f.clear();
         if analog.load(Ordering::Relaxed) {
             let x: &[C32] = if h.fs > 30e6 {
