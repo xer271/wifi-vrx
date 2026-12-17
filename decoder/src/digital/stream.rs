@@ -17,6 +17,12 @@ const ACQ_SYMBOLS: usize = 400;
 /// cp_sync's peak over mean: about 3 on a locked digital video signal, near 1 on noise.
 const MIN_CP_RATIO: f32 = 1.5;
 const TRACK_EVERY: usize = 64;
+const INIT_TRACKS: usize = 6;
+/// Alpha-beta gains of the timing tracker, per track (2.5 ms).
+const TRACK_A: f32 = 0.1;
+const TRACK_B: f32 = 0.005;
+/// Data symbols at a frame's end, before the next training run, in which the clock stays put.
+const SHIFT_GUARD: u64 = 24;
 /// Symbols without a training run before the lock counts as lost (two 1080p30 frames).
 const LOST_AFTER: u64 = 1800;
 /// A frame whose successor's training run never came is decoded without its X symbol after this many symbols.
@@ -35,12 +41,22 @@ struct Lock {
     /// Stream index (27 MS/s) of the next symbol's CP start.
     next: u64,
     last_run: u64,
-    /// Smoothed CP peak position against the symbol clock, in samples, and its value just after locking.
-    peak: f32,
-    peak0: f32,
-    tracks: u32,
-    /// Samples to move the symbol clock by at the next frame's first data symbol.
-    shift: i64,
+    /// The adapter's sample clock can be 13 ppm off the VTX's (6 samples a 720p60 frame), so the CP peak is followed
+    /// against the uncorrected clock (tau, in samples) with its drift per track, and the clock moved to hold it at
+    /// target.
+    tau: f32,
+    rate: f32,
+    target: f32,
+    first: Vec<f32>,
+    /// Whole samples the clock has moved, and the symbol before which it may move again (none inside a frame's
+    /// training run, whose symbols must stay coherent).
+    moved: i64,
+    open_until: u64,
+    /// Start of each symbol since the last track, and the sum of `moved` over them.
+    starts: Vec<u64>,
+    moved_sum: i64,
+    /// Tracks in a row whose CP peak barely beat the correlation half a symbol away.
+    weak: u32,
 }
 
 pub struct Decoder {
@@ -114,7 +130,9 @@ impl Decoder {
             }
         }
         let keep = match &self.lock {
-            Some(l) => (l.next - self.y0).saturating_sub((TRACK_EVERY * SYM + 4) as u64) as usize,
+            Some(l) => {
+                l.starts.first().map_or(l.next, |&s| s.min(l.next)).saturating_sub(self.y0 + SYM as u64) as usize
+            }
             None => 0,
         };
         if keep > 1 << 18 {
@@ -155,7 +173,21 @@ impl Decoder {
         let s = self.y0 + c.start as u64;
         let mut demod = Demod::new(c.cfo);
         let whole_bins = demod.whole_bins(&self.y[c.start..], s);
-        self.lock = Some(Lock { demod, whole_bins, next: s, last_run: self.nsym, peak: 0.0, peak0: 0.0, tracks: 0, shift: 0 });
+        self.lock = Some(Lock {
+            demod,
+            whole_bins,
+            next: s,
+            last_run: self.nsym,
+            tau: 0.0,
+            rate: 0.0,
+            target: 0.0,
+            first: vec![],
+            moved: 0,
+            open_until: 0,
+            starts: vec![],
+            moved_sum: 0,
+            weak: 0,
+        });
         self.spec.clear();
         self.spec0 = self.nsym;
         self.run_start = None;
@@ -166,7 +198,17 @@ impl Decoder {
 
     fn symbols(&mut self, out: &mut Vec<Frame>, tm: &mut Instant) {
         loop {
-            let Some(l) = &self.lock else { return };
+            let in_run = self.run_start.is_some();
+            let Some(l) = &mut self.lock else { return };
+            if l.first.len() == INIT_TRACKS && self.nsym < l.open_until && !in_run {
+                let d = (l.tau - l.target).round() as i64 - l.moved;
+                if d != 0 {
+                    l.next = l.next.wrapping_add_signed(d);
+                    l.moved += d;
+                }
+            }
+            l.starts.push(l.next);
+            l.moved_sum += l.moved;
             let off = (l.next - self.y0) as usize;
             if off + SYM + 2 > self.y.len() {
                 return;
@@ -194,7 +236,7 @@ impl Decoder {
                 self.track();
                 self.lap(1, tm);
             }
-            if self.nsym > self.lock.as_ref().unwrap().last_run + LOST_AFTER {
+            if self.lock.as_ref().is_none_or(|l| self.nsym > l.last_run + LOST_AFTER) {
                 self.lock = None;
                 return;
             }
@@ -207,20 +249,18 @@ impl Decoder {
             self.run_start.get_or_insert(t);
             return;
         }
-        let Some(rs) = self.run_start.take() else { return };
+        let Some(rs) = self.run_start.take() else {
+            return;
+        };
         if t - rs < 10 {
             return;
         }
         let run = (rs, t + 1);
         let l = self.lock.as_mut().unwrap();
         l.last_run = self.nsym;
-        // A clock step inside a training run would break its coherence; here, at the first data symbols, every symbol
-        // of the frame the equalizer compares sits on the same side of it.
-        if l.shift != 0 {
-            l.next = l.next.wrapping_add_signed(l.shift);
-            l.peak -= l.shift as f32;
-            l.shift = 0;
-        }
+        // Until a frame's length is known the clock moves only at its first data symbol.
+        let open = self.pending.map_or(1, |p| (run.0 - p.0).saturating_sub(SHIFT_GUARD + (run.1 - run.0)));
+        l.open_until = self.nsym + open.max(1);
         if let Some(p) = self.pending.replace(run) {
             self.decode(p, Some(run.0), out, tm);
         }
@@ -252,20 +292,23 @@ impl Decoder {
         }
     }
 
-    /// Over the last TRACK_EVERY symbols: move the symbol clock a sample toward the CP correlation's peak, and pull
-    /// the fractional carrier offset toward the CP's phase.
+    /// Over the symbols since the last track: follow the CP correlation's peak, and pull the fractional carrier
+    /// offset toward the CP's phase.
     fn track(&mut self) {
         let l = self.lock.as_mut().unwrap();
-        let first = l.next - (TRACK_EVERY * SYM) as u64;
-        if first < self.y0 + 2 {
+        let starts = std::mem::take(&mut l.starts);
+        let moved = std::mem::take(&mut l.moved_sum) as f32 / starts.len().max(1) as f32;
+        if starts.is_empty() || starts[0] < self.y0 + (SYM / 2) as u64 {
             return;
         }
-        let y = &self.y[(first - self.y0) as usize - 2..];
         let mut score = [0f32; 5];
+        let mut off = 0f32;
         let mut acc = C32::new(0.0, 0.0);
-        for k in 0..TRACK_EVERY {
+        for &st in &starts {
+            off += mag(cp_corr(&self.y[(st - self.y0) as usize - SYM / 2..]));
+            let y = &self.y[(st - self.y0) as usize - 2..];
             for (d, sc) in score.iter_mut().enumerate() {
-                let c = cp_corr(&y[k * SYM + d..]);
+                let c = cp_corr(&y[d..]);
                 *sc += mag(c);
                 if d == 2 {
                     acc += c;
@@ -273,21 +316,36 @@ impl Decoder {
             }
         }
         let best = (1..4).fold(2, |b, d| if score[d] > score[b] { d } else { b });
+        // A gap in the samples (a USB drop) moves the symbols far outside the search; find them again.
+        l.weak = if score[best] < MIN_CP_RATIO * off { l.weak + 1 } else { 0 };
+        if l.weak >= 2 {
+            self.lock = None;
+            return;
+        }
         let (l0, c0, r0) = (score[best - 1], score[best], score[best + 1]);
         let den = l0 - 2.0 * c0 + r0;
         let pos = best as f32 - 2.0 + if den < 0.0 { (0.5 * (l0 - r0) / den).clamp(-0.5, 0.5) } else { 0.0 };
-        // The CP peak is flat and noisy (the C5's front end smears it), so steer by a slow average against where it
-        // sat over the first tracks, and only for a whole sample of drift.
-        l.tracks += 1;
-        if l.tracks <= 8 {
-            l.peak += (pos - l.peak) / l.tracks as f32;
-            l.peak0 = l.peak;
-        } else {
-            l.peak += 0.05 * (pos - l.peak);
-            let drift = l.peak - l.peak0;
-            if l.shift == 0 && drift.abs() > 1.0 {
-                l.shift = drift.signum() as i64;
+        let abs = pos + moved;
+        // The CP peak is flat and noisy (the C5's front end smears it): fit a line to the first tracks, then follow it.
+        if l.first.len() < INIT_TRACKS {
+            l.first.push(abs);
+            if l.first.len() == INIT_TRACKS {
+                let n = INIT_TRACKS as f32;
+                let xm = (n - 1.0) / 2.0;
+                let ym = l.first.iter().sum::<f32>() / n;
+                let (sxy, sxx) = l.first.iter().enumerate().fold((0f32, 0f32), |(a, b), (i, &y)| {
+                    let x = i as f32 - xm;
+                    (a + x * (y - ym), b + x * x)
+                });
+                l.rate = sxy / sxx;
+                l.target = ym - l.rate * xm;
+                l.tau = ym + l.rate * xm;
             }
+        } else {
+            l.tau += l.rate;
+            let e = abs - l.tau;
+            l.tau += TRACK_A * e;
+            l.rate += TRACK_B * e;
         }
         let bin = FS / N as f64;
         let cur = l.demod.cfo - l.whole_bins as f64 * bin;
@@ -297,5 +355,52 @@ impl Decoder {
         if d.abs() > 5.0 && d.abs() < 300.0 {
             l.demod.set_cfo(l.demod.cfo + 0.03 * d);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Random OFDM at 27 MS/s that loses a sample every `every` symbols, as a slow adapter clock would, and the true
+    /// start of each symbol.
+    fn drifting(symbols: usize, every: usize) -> (Vec<C32>, Vec<u64>) {
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        let (mut x, mut starts) = (vec![], vec![]);
+        for k in 0..symbols {
+            starts.push(x.len() as u64);
+            let body: Vec<C32> = (0..N).map(|_| C32::new(rnd(), rnd())).collect();
+            x.extend_from_slice(&body[N - CP..]);
+            x.extend_from_slice(&body[..if k % every == every - 1 { N - 1 } else { N }]);
+        }
+        (x, starts)
+    }
+
+    #[test]
+    fn symbol_clock_follows_a_drifting_sample_clock() {
+        let (y, starts) = drifting(1600, 60);
+        let mut d = Decoder::new();
+        d.y = y;
+        assert!(d.acquire());
+        d.lock.as_mut().unwrap().open_until = u64::MAX;
+        d.symbols(&mut vec![], &mut Instant::now());
+        let l = d.lock.as_ref().expect("still locked");
+        let err = starts.iter().map(|&s| s as i64 - l.next as i64).min_by_key(|e| e.abs()).unwrap();
+        assert!(err.abs() <= 3, "clock {err} samples off after {} samples of drift", 1600 / 60);
+    }
+
+    #[test]
+    fn a_gap_in_the_samples_drops_the_lock() {
+        let (mut y, _) = drifting(1200, 1000);
+        y.drain(600 * SYM..600 * SYM + 350);
+        let mut d = Decoder::new();
+        d.y = y;
+        assert!(d.acquire());
+        d.symbols(&mut vec![], &mut Instant::now());
+        assert!(d.lock.is_none());
     }
 }

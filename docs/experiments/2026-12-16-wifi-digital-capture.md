@@ -52,7 +52,7 @@ Can the Wi-Fi adapter capture digital video well enough for the decoder, and whi
 
 ## Verdict
 
-Open. Capture works: no restarts, 30 dropped banks in 14 captures, clean sync and slots at any offset from −8 to +7 MHz, with carrier +2 or +7 MHz cleanest (0.000 % and 0.007 % noisy slots). The decoded data is wrong somewhere between slots and codec on Wi-Fi adapter captures.
+Open; resolved in [2026-12-16-wifi-digital-clock-drift.md](2026-12-16-wifi-digital-clock-drift.md): the Wi-Fi adapter's sample clock drifts 13 ppm against the VTX's and the stream tracker fell behind, so the noisy-slot figures here come from mistimed frames. Capture works: no restarts, 30 dropped banks in 14 captures, clean sync and slots at any offset from −8 to +7 MHz, with carrier +2 or +7 MHz cleanest (0.000 % and 0.007 % noisy slots). The decoded data is wrong somewhere between slots and codec on Wi-Fi adapter captures.
 
 ## Next
 
