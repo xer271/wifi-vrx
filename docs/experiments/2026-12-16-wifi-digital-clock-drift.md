@@ -7,7 +7,7 @@ Why do the first Wi-Fi adapter digital video captures ([2026-12-16-wifi-digital-
 ## Setup
 
 - Commit: the stream tracker change after xprkrtmrqpmx, release build; p4vrx digitalrx (2026-12-02) instrumented in a scratch copy for the diagnosis.
-- Captures: the 14 Wi-Fi adapter captures, R1 (5658 MHz) and R6 (5843 MHz), centre offsets −12 to +12 MHz, 2 s each, in `digital/wifi` beside the repo. C5 control: `iq-R8-20261118-191442` and the two other `rake check` captures.
+- Captures: the 14 Wi-Fi adapter captures, R1 (5658 MHz) and R6 (5843 MHz), centre offsets −12 to +12 MHz, 2 s each, outside the repo. C5 control: `iq-R8-20261118-191442` and the two other `rake check` captures.
 
 ## Method
 
@@ -51,10 +51,10 @@ Wi-Fi adapter captures, every frame, streamed; 20 MS/s cuts the 40 MS/s capture 
 | R6 | 12 | 113 | 113 | 8.38 | 2 | 113 | 113 | 15.59 | 113 | 113 | 15.39 |
 
 - 40 MS/s: every frame decodes, 1605 of 1605. Noisy slots 0.2 to 2.7 % from −6 to +6 MHz asked (−8 to +7 actual), except R1 +3 at 5.0 %; 8 to 15 % at ±12. The captures with a sample gap relock once (locks 2).
-- 20 MS/s: still every frame, but noisy slots 10 to 18 % at offsets within ±6 MHz, against 0.2 to 2.7 % at 40. BW 10 is 0.2 to 1.7 points better than 9.5. Pictures show scattered wrong blocks where 40 MS/s is clean (`digital/wifi/rate-40-vs-20-R1o0-R6o6.png` beside the repo).
+- 20 MS/s: still every frame, but noisy slots 10 to 18 % at offsets within ±6 MHz, against 0.2 to 2.7 % at 40. BW 10 is 0.2 to 1.7 points better than 9.5. Pictures show scattered wrong blocks where 40 MS/s is clean (`rate-40-vs-20-R1o0-R6o6.png`, outside the repo).
 - C5 (`rake check`): passes. Batch differs from digitalrx in 0.0001 to 0.0002 % of slots (unchanged). Stream noisy slots 34901, 303109 and 100936 against digitalrx's 34086, 297112 and 97068 (2 to 4 % more); the old tracker gave 26966, 281743 and 83128. Shift hysteresis of 1 to 1.5 samples changed these by under 1 %. Placing the FFT window 6 to 12 samples later cut noisy slots by up to half but lost frames.
 - Tests: `symbol_clock_follows_a_drifting_sample_clock` (random OFDM losing a sample every 60 symbols: the clock ends within 3 samples, 23 off without shifts) and `a_gap_in_the_samples_drops_the_lock`.
-- Pictures: `digital/wifi/fixed-R1-o0-f100.png` and `fixed-R6-o6-f100.png` beside the repo.
+- Pictures: `fixed-R1-o0-f100.png` and `fixed-R6-o6-f100.png`, outside the repo.
 
 ## Verdict
 

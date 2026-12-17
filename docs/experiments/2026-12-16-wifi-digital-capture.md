@@ -13,7 +13,7 @@ Can the Wi-Fi adapter capture digital video well enough for the decoder, and whi
 
 ## Method
 
-- `rake 'digitalcap[R1]' DIR=…/digital/wifi OFFSETS=-12,-6,-3,0,3,6,12`, then the same for R6.
+- `rake 'digitalcap[R1]' DIR=… OFFSETS=-12,-6,-3,0,3,6,12`, then the same for R6.
 - Per capture: `wvrx-detect` (cyclic-prefix score), `wvrx-replay FILE 0 OUTDIR` (16 frames as PPM), `WVRX_STREAM=8192 wvrx-replay FILE` (every frame's slot counts), and `wvrx-live < FILE | ffmpeg -crf 12` to mp4 with its last frame as PNG.
 - Controls: a copy of R1 +0 with Q negated and shift_hz flipped (spectrum inverted); a frame from the C5 capture iq-20261104-191225.0 decoded earlier by p4vrx.
 

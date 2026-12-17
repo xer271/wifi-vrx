@@ -83,7 +83,7 @@ type receiverJSON struct {
 	Mode    string         `json:"mode"`
 	Rate    int            `json:"msps,omitempty"`
 	Analog  int            `json:"analog_msps"`
-	Digital video  int            `json:"digital_msps"`
+	Digital      int            `json:"digital_msps"`
 	Note    string         `json:"note,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Since   time.Time      `json:"since"`
@@ -116,7 +116,7 @@ func (r *receiver) snapshot() receiverJSON {
 	case "digital":
 		rate = r.digitalMSPS
 	}
-	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Analog: r.analogMSPS, digital video: r.digitalMSPS, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
+	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Analog: r.analogMSPS, Digital: r.digitalMSPS, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
 }
 
 func (r *receiver) setState(s, err string) {
@@ -172,7 +172,7 @@ var errNoUSBRoom = errors.New("this USB bus has no room for another 40 MS/s digi
 // that is decoding digital video to 40 needs room in its bus's USB budget.
 func (r *receiver) setDigitalRate(msps int) error {
 	if msps != 20 && msps != 40 {
-		return fmt.Errorf("Digital video rate %d: want 20 or 40", msps)
+		return fmt.Errorf("digital video rate %d: want 20 or 40", msps)
 	}
 	r.mu.Lock()
 	if msps == r.digitalMSPS {

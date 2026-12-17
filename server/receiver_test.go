@@ -55,7 +55,7 @@ func TestDigitalRatePerReceiverAndUSBBudget(t *testing.T) {
 		return w
 	}
 
-	assert.Equal(t, 40, rx1.snapshot().digital video)
+	assert.Equal(t, 40, rx1.snapshot().Digital)
 	assert.Equal(t, http.StatusBadRequest, put("rx1", `{"msps":30}`).Code)
 	assert.Equal(t, http.StatusNotFound, put("rx9", `{"msps":20}`).Code)
 
@@ -63,7 +63,7 @@ func TestDigitalRatePerReceiverAndUSBBudget(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), `"digital_msps":20`)
 	assert.Len(t, rx2.restart, 1)
-	assert.Equal(t, 40, rx1.snapshot().digital video)
+	assert.Equal(t, 40, rx1.snapshot().Digital)
 	assert.Empty(t, rx1.restart)
 
 	// rx1 holds bus 0's one 40 MS/s slot; rx2 is decoding digital video at 20 and so holds none.
@@ -72,7 +72,7 @@ func TestDigitalRatePerReceiverAndUSBBudget(t *testing.T) {
 	w = put("rx2", `{"msps":40}`)
 	assert.Equal(t, http.StatusConflict, w.Code)
 	assert.Contains(t, w.Body.String(), "no room")
-	assert.Equal(t, 20, rx2.snapshot().digital video)
+	assert.Equal(t, 20, rx2.snapshot().Digital)
 
 	// Another bus has its own budget, and a receiver not in digital video mode can always choose 40.
 	rx3.digitalMSPS, rx3.rate = 20, "digital"

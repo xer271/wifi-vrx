@@ -183,7 +183,7 @@ function draw(c, rx) {
   c.pill.className = 'pill ' + cls;
   c.pill.title = why;
   const mode = rx.mode || 'none';
-  c.mode.textContent = mode.toUpperCase();
+  c.mode.textContent = mode === 'digital' ? 'DIGITAL' : mode.toUpperCase();
   c.mode.className = 'mode ' + mode;
   if (c.bandSelect.value !== band) c.bandSelect.value = band;
   const mhz = (bands.find(b => b.name === band) || bands[0]).mhz;

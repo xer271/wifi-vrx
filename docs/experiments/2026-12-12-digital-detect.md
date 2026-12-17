@@ -7,7 +7,7 @@ Can a receiver sitting at 20 MS/s for analog tell that a channel carries digital
 ## Setup
 
 - Commit: this one.
-- Signal: the C5 captures in reference-captures (40 MS/s, 7-bit, narrow filter), digital video and NTSC analog; halved to 20 MS/s with the analog halfband filter for the 20 MS/s case.
+- Signal: the C5 reference captures (40 MS/s, 7-bit, narrow filter), digital video and NTSC analog; halved to 20 MS/s with the analog halfband filter for the 20 MS/s case.
 
 ## Method
 
