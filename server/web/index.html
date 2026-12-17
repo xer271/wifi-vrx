@@ -84,6 +84,12 @@ async function tune(id, channel) {
   refresh();
 }
 
+async function setAnalogRate(id, msps) {
+  const res = await fetch(`/api/receivers/${id}/analog-rate`, { method: 'PUT', body: JSON.stringify({ msps }) });
+  if (!res.ok) alert((await res.json()).error);
+  refresh();
+}
+
 const stacked = matchMedia('(max-width: 800px) and (orientation: portrait)');
 const SIDE = 52, BOTTOM = 32;
 
@@ -108,7 +114,10 @@ function card(rx) {
   const info = el('div', 'info');
   c.ch = el('span', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill'); c.mode = el('span', 'mode'); c.meta = el('span', 'meta');
   const extra = el('span', 'extra');
-  extra.append(c.mhz, c.mode, c.meta, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
+  // Analog video after the discriminator at 10 or 20 MS/s; a change restarts this receiver.
+  c.analog = el('button', 'copy');
+  c.analog.onclick = (e) => { e.stopPropagation(); setAnalogRate(rx.id, c.last.analog_msps === 20 ? 10 : 20); };
+  extra.append(c.mhz, c.mode, c.meta, c.analog, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
   info.append(el('span', 'id', rx.id), c.ch, c.pill, extra);
   const screen = el('div', 'screen');
   const video = el('div', 'video');
@@ -181,6 +190,8 @@ function draw(c, rx) {
     b.title = `Tune to ${band}${i + 1}, ${mhz[i]} MHz`;
     b.classList.toggle('on', ch === band + (i + 1));
   });
+  c.analog.textContent = `video ${rx.analog_msps}`;
+  c.analog.title = `Analog video at ${rx.analog_msps} MS/s; click to restart this receiver at ${rx.analog_msps === 20 ? 10 : 20}`;
   const facts = [];
   if (rx.live && rx.live.noise !== undefined) facts.push(`noise ${Number(rx.live.noise).toFixed(1)}`);
   if (rx.iq && rx.iq.gain !== undefined) facts.push(`gain ${rx.iq.gain} dB`);

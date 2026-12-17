@@ -58,6 +58,11 @@ type receiver struct {
 	stdin   io.Writer
 	restart chan struct{}
 	stop    context.CancelFunc
+
+	// analogMSPS is wvrx-live's analog video rate after the discriminator, 10 or 20, as WVRX_VIDEO_RATE.
+	analogMSPS int
+	// endRun stops the running pipeline, so run starts it again at once.
+	endRun context.CancelFunc
 }
 
 type receiverJSON struct {
@@ -70,6 +75,7 @@ type receiverJSON struct {
 	State   string         `json:"state"`
 	Mode    string         `json:"mode"`
 	Rate    int            `json:"msps,omitempty"`
+	Analog  int            `json:"analog_msps"`
 	Note    string         `json:"note,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Since   time.Time      `json:"since"`
@@ -82,7 +88,7 @@ func newReceiver(id string, bus int, port string, fake bool, channel string) *re
 	if fake && strings.ContainsAny(id[len(id)-1:], "02468") {
 		engine = "digital"
 	}
-	return &receiver{ID: id, Bus: bus, Port: port, Fake: fake, engine: engine, channel: channel, state: "starting", since: time.Now(), restart: make(chan struct{}, 1)}
+	return &receiver{ID: id, Bus: bus, Port: port, Fake: fake, engine: engine, channel: channel, analogMSPS: 10, state: "starting", since: time.Now(), restart: make(chan struct{}, 1)}
 }
 
 func (r *receiver) snapshot() receiverJSON {
@@ -102,7 +108,7 @@ func (r *receiver) snapshot() receiverJSON {
 	case "digital":
 		rate = 40
 	}
-	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
+	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Analog: r.analogMSPS, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
 }
 
 func (r *receiver) setState(s, err string) {
@@ -135,6 +141,30 @@ func (r *receiver) setChannel(ch string) error {
 	return err
 }
 
+// setAnalogRate restarts this receiver's pipeline with wvrx-live's analog video at msps (10 or 20).
+func (r *receiver) setAnalogRate(msps int) error {
+	if msps != 10 && msps != 20 {
+		return fmt.Errorf("analog video rate %d: want 10 or 20", msps)
+	}
+	r.mu.Lock()
+	if msps == r.analogMSPS {
+		r.mu.Unlock()
+		return nil
+	}
+	r.analogMSPS = msps
+	end := r.endRun
+	r.mu.Unlock()
+	log.Printf("%s: analog video at %d MS/s; restarting", r.ID, msps)
+	select {
+	case r.restart <- struct{}{}:
+	default:
+	}
+	if end != nil {
+		end()
+	}
+	return nil
+}
+
 // run keeps the pipeline going until ctx ends, restarting it with a growing pause when it fails.
 func (r *receiver) run(ctx context.Context, cfg config) {
 	ctx, r.stop = context.WithCancel(ctx)
@@ -162,9 +192,10 @@ func (r *receiver) run(ctx context.Context, cfg config) {
 		select {
 		case <-ctx.Done():
 		case <-time.After(backoff):
+			backoff = min(2*backoff, 10*time.Second)
 		case <-r.restart:
+			backoff = time.Second
 		}
-		backoff = min(2*backoff, 10*time.Second)
 	}
 	r.setState("stopped", "")
 }
@@ -247,15 +278,21 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r.mu.Lock()
-	ch := r.channel
+	ch, analog := r.channel, r.analogMSPS
+	r.endRun = cancel
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.endRun = nil
+		r.mu.Unlock()
+	}()
 	iq := command(ctx, cfg.IQ, append([]string{"--bus", strconv.Itoa(r.Bus), "--port", r.Port, "--freq", ch}, cfg.DigitalArgs...)...)
 	if cfg.Replay != nil {
 		iq = command(ctx, cfg.Replay[0], cfg.Replay[1:]...)
 	}
 	live := command(ctx, cfg.Live)
 	for _, c := range []*exec.Cmd{iq, live} {
-		c.Env = append(os.Environ(), "WVRX_QOS="+cfg.QoS, "WVRX_DIGITAL_RATE="+cfg.DigitalRate)
+		c.Env = append(os.Environ(), "WVRX_QOS="+cfg.QoS, "WVRX_DIGITAL_RATE="+cfg.DigitalRate, "WVRX_VIDEO_RATE="+strconv.Itoa(analog))
 	}
 	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", fmt.Sprintf("%dx%d", videoWidth, videoHeight), "-framerate", strconv.Itoa(videoRate), "-i", "pipe:0")
 
@@ -331,7 +368,7 @@ func (r *receiver) runFake(ctx context.Context, cfg config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r.mu.Lock()
-	ch := r.channel
+	ch, analog := r.channel, r.analogMSPS
 	r.mu.Unlock()
 	_, mhz, _ := channelMHz(ch)
 	label := fmt.Sprintf("%s  %s  %d MHz  (fake)", r.ID, ch, mhz)
@@ -357,7 +394,7 @@ func (r *receiver) runFake(ctx context.Context, cfg config) error {
 		case <-tick.C:
 			r.mu.Lock()
 			// L band stands in for an empty channel, so the page's unlocked state can be seen.
-			r.live = map[string]any{"locked": !strings.HasPrefix(ch, "L"), "std": "NTSC", "fields": 60, "clicks": 0, "noise": 0.2 + rand.Float64()*0.3}
+			r.live = map[string]any{"locked": !strings.HasPrefix(ch, "L"), "std": "NTSC", "fields": 60, "clicks": 0, "noise": 0.2 + rand.Float64()*0.3, "video_rate": analog}
 			r.iq = map[string]any{"ev": "status", "state": "streaming", "centre_hz": float64(mhz+6) * 1e6, "gain": 12.0, "level": 600 + rand.Float64()*100}
 			r.mu.Unlock()
 		}

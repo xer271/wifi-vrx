@@ -64,6 +64,25 @@ func (s *server) routes() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, s.view(r, rx))
 	})
+	mux.HandleFunc("PUT /api/receivers/{id}/analog-rate", func(w http.ResponseWriter, r *http.Request) {
+		rx := s.find(r.PathValue("id"))
+		if rx == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such receiver"})
+			return
+		}
+		var body struct {
+			MSPS int `json:"msps"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := rx.setAnalogRate(body.MSPS); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.view(r, rx))
+	})
 	mux.HandleFunc("GET /api/trackside", func(w http.ResponseWriter, r *http.Request) {
 		if s.trackside == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not following FPV Trackside; start with -trackside URL"})
