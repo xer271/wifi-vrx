@@ -4,14 +4,41 @@
 use num_complex::Complex32 as C32;
 use std::f64::consts::PI;
 
-/// The discriminator runs on 20 MS/s; the video after its low-pass on every DECIM-th sample. 1 keeps 20 MS/s.
 const FS_IQ: f64 = 20e6;
-pub const DECIM: usize = 2;
-pub const FS: f64 = FS_IQ / DECIM as f64;
 const HB: usize = 23;
 const LP: usize = 25;
 /// Video stops at 4.2 MHz (NTSC) to 5 MHz (PAL); the sound carriers start at 6 MHz.
 const LP_CUT: f64 = 4.6e6;
+
+/// The video rate: the discriminator runs on 20 MS/s, and the video after its low-pass keeps every decim-th sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub decim: usize,
+}
+
+impl Rate {
+    pub const MS10: Rate = Rate { decim: 2 };
+    pub const MS20: Rate = Rate { decim: 1 };
+
+    pub fn fs(self) -> f64 {
+        FS_IQ / self.decim as f64
+    }
+
+    pub fn msps(self) -> u32 {
+        20 / self.decim as u32
+    }
+
+    /// WVRX_VIDEO_RATE=20 for 20 MS/s; anything else keeps 10.
+    pub fn from_env() -> Rate {
+        if std::env::var("WVRX_VIDEO_RATE").is_ok_and(|v| v == "20") { Rate::MS20 } else { Rate::MS10 }
+    }
+}
+
+impl Default for Rate {
+    fn default() -> Self {
+        Rate::MS10
+    }
+}
 
 pub fn kaiser_sinc(n: usize, fc: f64, beta: f64) -> Vec<f32> {
     let i0 = |x: f64| {
@@ -93,20 +120,22 @@ pub struct Demod {
     f: Vec<f32>,
     dr: Vec<f32>,
     di: Vec<f32>,
-    /// Samples since the last kept one, mod DECIM.
+    decim: usize,
+    /// Samples since the last kept one, mod decim.
     phase: usize,
-    ph: [Vec<f32>; DECIM],
+    ph: Vec<Vec<f32>>,
 }
 
 impl Default for Demod {
     fn default() -> Self {
-        Self::new()
+        Self::new(Rate::default())
     }
 }
 
 impl Demod {
-    pub fn new() -> Self {
+    pub fn new(rate: Rate) -> Self {
         Demod {
+            decim: rate.decim,
             lp: kaiser_sinc(LP, LP_CUT / FS_IQ, 6.0),
             dc: C32::new(0.0, 0.0),
             prev: C32::new(1.0, 0.0),
@@ -114,11 +143,11 @@ impl Demod {
             dr: vec![],
             di: vec![],
             phase: 0,
-            ph: Default::default(),
+            ph: vec![vec![]; rate.decim],
         }
     }
 
-    /// Appends the discriminator output, in MHz, at FS, for 20 MS/s IQ.
+    /// Appends the discriminator output, in MHz, at the video rate, for 20 MS/s IQ.
     pub fn push(&mut self, z: &[C32], out: &mut Vec<f32>) {
         let n = z.len();
         if n == 0 {
@@ -148,19 +177,20 @@ impl Demod {
         }
         // The low-pass at the kept samples only. With f split by phase, each tap reads a contiguous run of one phase
         // across all outputs, so the inner loop vectorises.
-        let first = (DECIM - self.phase) % DECIM;
-        let nd = n.saturating_sub(first).div_ceil(DECIM);
-        self.phase = (self.phase + n) % DECIM;
+        let decim = self.decim;
+        let first = (decim - self.phase) % decim;
+        let nd = n.saturating_sub(first).div_ceil(decim);
+        self.phase = (self.phase + n) % decim;
         for (p, ph) in self.ph.iter_mut().enumerate() {
             ph.clear();
-            ph.extend(self.f.iter().skip(p).step_by(DECIM));
+            ph.extend(self.f.iter().skip(p).step_by(decim));
         }
         let o0 = out.len();
         out.resize(o0 + nd, 0.0);
         let dst = &mut out[o0..];
         for (t, &c) in self.lp.iter().enumerate() {
             let i = first + t;
-            let src = &self.ph[i % DECIM][i / DECIM..][..nd];
+            let src = &self.ph[i % decim][i / decim..][..nd];
             for (o, &x) in dst.iter_mut().zip(src) {
                 *o = x.mul_add(c, *o);
             }
@@ -184,6 +214,12 @@ mod tests {
 
     #[test]
     fn tone_reads_its_frequency() {
+        for rate in [Rate::MS10, Rate::MS20] {
+            tone_at(rate);
+        }
+    }
+
+    fn tone_at(rate: Rate) {
         let f0 = 1.5e6;
         let raw: Vec<C32> = (0..40_000)
             .map(|n| {
@@ -191,14 +227,14 @@ mod tests {
                 C32::new(p.cos() as f32 * 50.0, p.sin() as f32 * 50.0)
             })
             .collect();
-        let (mut hb, mut d) = (Halfband::new(), Demod::new());
+        let (mut hb, mut d) = (Halfband::new(), Demod::new(rate));
         let (mut z, mut out) = (vec![], vec![]);
         for c in raw.chunks(4096) {
             z.clear();
             hb.push(c, &mut z);
             d.push(&z, &mut out);
         }
-        assert!(out.len() > 19_000 / DECIM);
+        assert!(out.len() > 19_000 / rate.decim);
         assert!(out[1000..].iter().all(|v| (v - 1.5).abs() < 1e-3), "{}", out[1000]);
     }
 }

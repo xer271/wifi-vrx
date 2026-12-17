@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Times the halfband (only for 40 MS/s captures), the demod and the video decoder.
 fn decode(raw: &[num_complex::Complex32], fs: f64, out: Option<&Path>, verbose: bool) -> [Duration; 3] {
-    let (mut hb, mut dm, mut dec) = (Halfband::new(), Demod::new(), video::Decoder::new());
+    let (mut hb, mut dm, mut dec) = (Halfband::new(), Demod::default(), video::Decoder::default());
     let (mut z, mut f, mut fields) = (vec![], vec![], vec![]);
     let mut t = [Duration::ZERO; 3];
     let mut n = 0;

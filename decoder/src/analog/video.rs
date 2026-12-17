@@ -1,16 +1,16 @@
-//! Composite video at 20 MS/s (the discriminator's output, in MHz) to fields: find the sync polarity and the
+//! Composite video at 10 or 20 MS/s (the discriminator's output, in MHz) to fields: find the sync polarity and the
 //! standard, lock a line clock to the hsync edges, clamp each line to its back porch, count lines from the
 //! vertical sync, and sample the active picture.
 
 use super::chroma::{self, Chroma};
-use super::demod::{DECIM, FS, kaiser_sinc};
+use super::demod::{Rate, kaiser_sinc};
 use num_complex::Complex32 as C32;
 
 #[derive(Debug, PartialEq)]
 pub struct Standard {
     pub name: &'static str,
-    /// Line period, in samples at FS.
-    pub line: f64,
+    /// Line period, in µs.
+    pub line_us: f64,
     /// Active picture start after the hsync leading edge, and its width, in µs (BT.601's 720 samples).
     pub active_start: f64,
     pub active_width: f64,
@@ -28,14 +28,19 @@ pub struct Standard {
 }
 
 impl Standard {
+    /// Line period, in samples at fs.
+    pub fn line(&self, fs: f64) -> f64 {
+        self.line_us * fs / 1e6
+    }
+
     pub fn field_rate(&self) -> f64 {
-        FS / self.line / (self.lines_per_frame as f64 / 2.0)
+        1e6 / self.line_us / (self.lines_per_frame as f64 / 2.0)
     }
 }
 
 pub const NTSC: Standard = Standard {
     name: "NTSC",
-    line: 63.555_556 * FS / 1e6,
+    line_us: 63.555_556,
     active_start: 122.0 / 13.5,
     active_width: 720.0 / 13.5,
     lines: 240,
@@ -48,7 +53,7 @@ pub const NTSC: Standard = Standard {
 
 pub const PAL: Standard = Standard {
     name: "PAL",
-    line: 64.0 * FS / 1e6,
+    line_us: 64.0,
     active_start: 132.0 / 13.5,
     active_width: 720.0 / 13.5,
     lines: 288,
@@ -98,6 +103,8 @@ pub struct Stats {
 
 struct Lock {
     std: &'static Standard,
+    /// std's line period in samples.
+    nominal: f64,
     /// Stream index of the last edge where the standard was detected afresh.
     detected: f64,
     /// Detections in a row that found nothing; each doubles the wait before the next, up to IDLE_MAX.
@@ -128,25 +135,27 @@ struct Lock {
 }
 
 impl Lock {
-    fn new(std: &'static Standard, sign: f32, edge: f64, tip: f32, blank: f32) -> Self {
+    fn new(t: &Timing, std: &'static Standard, sign: f32, edge: f64, tip: f32, blank: f32) -> Self {
+        let nominal = std.line(t.fs);
         Lock {
             std,
+            nominal,
             detected: edge,
             idle: 0,
             measured: true,
             sign,
             edge,
-            period: std.line,
+            period: nominal,
             tip,
             blank,
             misses: 0,
             line: Some(0),
             in_vsync: false,
             field: Some(Field::new(std, 0)),
-            chroma: std.fsc.map(Chroma::new),
+            chroma: std.fsc.map(|fsc| Chroma::new(fsc, t.rate)),
             yh: match std.fsc {
-                Some(fsc) => chroma::luma_filter(fsc),
-                None => kaiser_sinc(24 / DECIM | 1, 3.0e6 / FS, 5.0),
+                Some(fsc) => chroma::luma_filter(fsc, t.rate),
+                None => kaiser_sinc(24 / t.rate.decim | 1, 3.0e6 / t.fs, 5.0),
             },
             prev_uv: vec![],
             prev_seg: (vec![], 0.0),
@@ -169,26 +178,52 @@ pub struct Decoder {
     /// Stream index of buf[0].
     b0: u64,
     lock: Lock,
+    t: Timing,
     pub stats: Stats,
 }
 
-const US: f64 = FS / 1e6;
-/// Samples the standard is detected on (8 ms).
-const ACQ: usize = (8000.0 * US) as usize;
-/// Edge search window around the predicted edge, in samples (1.5 µs).
-const WIN: usize = (1.5 * US) as usize;
-/// An hsync's width, in samples (3.5 to 6 µs).
-const HSYNC: std::ops::RangeInclusive<usize> = (3.5 * US) as usize..=(6.0 * US) as usize;
-/// An edge must stay low for 80 % of this (1 µs).
-const LOW_RUN: usize = US as usize;
+/// Sample counts at one video rate.
+#[derive(Clone, Copy)]
+struct Timing {
+    rate: Rate,
+    fs: f64,
+    /// Samples per µs.
+    us: f64,
+    /// Samples the standard is detected on (8 ms).
+    acq: usize,
+    /// Edge search window around the predicted edge (1.5 µs).
+    win: usize,
+    /// An hsync's width (3.5 to 6 µs), inclusive.
+    hsync: (usize, usize),
+    /// An edge must stay low for 80 % of this (1 µs).
+    low_run: usize,
+    /// A jump between samples, as a fraction of black to white, that only an FM click makes (0.5 at 20 MS/s).
+    click: f32,
+}
+
+impl Timing {
+    fn new(rate: Rate) -> Self {
+        let fs = rate.fs();
+        let us = fs / 1e6;
+        Timing {
+            rate,
+            fs,
+            us,
+            acq: (8000.0 * us) as usize,
+            win: (1.5 * us) as usize,
+            hsync: ((3.5 * us) as usize, (6.0 * us) as usize),
+            low_run: us as usize,
+            click: 0.5 * rate.decim as f32,
+        }
+    }
+}
+
 const LOST_AFTER: u32 = 40;
 /// While nothing is found, detection backs off to once per 2^IDLE_MAX half-windows (64 ms): an empty channel
 /// would otherwise spend most of its CPU on it.
 const IDLE_MAX: u32 = 4;
 /// Misses after which the edge is looked for across the whole line, not just near where it should be.
 const WIDE_AFTER: u32 = 3;
-/// A jump between samples, as a fraction of black to white, that only an FM click makes (0.5 at 20 MS/s).
-const CLICK: f32 = 0.5 * DECIM as f32;
 
 fn catmull_rom(v: &[f32], t: f64) -> f32 {
     let i = t.floor() as usize;
@@ -199,12 +234,13 @@ fn catmull_rom(v: &[f32], t: f64) -> f32 {
 
 impl Default for Decoder {
     fn default() -> Self {
-        Self::new()
+        Self::new(Rate::default())
     }
 }
 
 impl Decoder {
-    pub fn new() -> Self {
+    pub fn new(rate: Rate) -> Self {
+        let t = Timing::new(rate);
         Decoder {
             seg: vec![],
             tipseg: (vec![], vec![]),
@@ -214,7 +250,8 @@ impl Decoder {
             buf: vec![],
             b0: 0,
             // Until a signal is found, a flywheel at NTSC timing with typical levels, so noise shows as snow.
-            lock: Lock { misses: LOST_AFTER + 1, measured: false, ..Lock::new(&NTSC, 1.0, 0.0, -4.4, -2.15) },
+            lock: Lock { misses: LOST_AFTER + 1, measured: false, ..Lock::new(&t, &NTSC, 1.0, 0.0, -4.4, -2.15) },
+            t,
             stats: Stats::default(),
         }
     }
@@ -226,8 +263,8 @@ impl Decoder {
     pub fn push(&mut self, x: &[f32], out: &mut Vec<Field>) {
         self.buf.extend_from_slice(x);
         self.lines(out);
-        // ACQ samples behind the edge stay, for detecting the standard while lost.
-        let keep = ((self.lock.edge.max(0.0) as u64).saturating_sub(self.b0 + 64 + ACQ as u64)) as usize;
+        // acq samples behind the edge stay, for detecting the standard while lost.
+        let keep = ((self.lock.edge.max(0.0) as u64).saturating_sub(self.b0 + 64 + self.t.acq as u64)) as usize;
         if keep > 1 << 16 {
             self.buf.drain(..keep);
             self.b0 += keep as u64;
@@ -236,7 +273,7 @@ impl Decoder {
 
     /// Polarity, standard and levels from w: the sign whose low tail makes hsync-wide pulses one line apart. Returns
     /// (sign, standard, tip, blank, index of an edge in w).
-    fn detect(w: &[f32]) -> Option<(f32, &'static Standard, f32, f32, usize)> {
+    fn detect(t: &Timing, w: &[f32]) -> Option<(f32, &'static Standard, f32, f32, usize)> {
         let mut best: Option<(usize, f32, &'static Standard, f32, f32, usize)> = None;
         for sign in [1f32, -1.0] {
             let mut s: Vec<f32> = w.iter().step_by(4).map(|v| sign * v).collect();
@@ -252,7 +289,7 @@ impl Decoder {
                     while j < w.len() && sign * w[j] < thr {
                         j += 1;
                     }
-                    if HSYNC.contains(&(j - i)) {
+                    if (t.hsync.0..=t.hsync.1).contains(&(j - i)) {
                         edges.push(i);
                     }
                     i = j;
@@ -260,9 +297,10 @@ impl Decoder {
                 i += 1;
             }
             for std in [&NTSC, &PAL] {
-                let hits = edges.windows(2).filter(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 0.3 * US).count();
+                let line = std.line(t.fs);
+                let hits = edges.windows(2).filter(|e| ((e[1] - e[0]) as f64 - line).abs() < 0.3 * t.us).count();
                 if hits > best.map_or(0, |b| b.0) {
-                    let first = edges.windows(2).find(|e| ((e[1] - e[0]) as f64 - std.line).abs() < 0.3 * US);
+                    let first = edges.windows(2).find(|e| ((e[1] - e[0]) as f64 - line).abs() < 0.3 * t.us);
                     best = Some((hits, sign, std, tip, blank, first.unwrap()[0]));
                 }
             }
@@ -273,22 +311,23 @@ impl Decoder {
     /// While lost, look for a signal of any polarity and standard on the samples before the edge, and if one is there
     /// put the line clock on its edges.
     fn redetect(&mut self) {
-        let l = &mut self.lock;
+        let (l, t) = (&mut self.lock, &self.t);
         l.detected = l.edge;
         let i = (l.edge - self.b0 as f64) as usize;
-        if i < ACQ {
+        if i < t.acq {
             return;
         }
-        let Some((sign, std, tip, blank, first)) = Self::detect(&self.buf[i - ACQ..i]) else {
+        let Some((sign, std, tip, blank, first)) = Self::detect(t, &self.buf[i - t.acq..i]) else {
             l.idle = (l.idle + 1).min(IDLE_MAX);
             return;
         };
-        let first = (self.b0 + (i - ACQ + first) as u64) as f64 - 1.0;
-        let edge = first + ((l.edge - first) / std.line).round() * std.line;
+        let first = (self.b0 + (i - t.acq + first) as u64) as f64 - 1.0;
+        let line = std.line(t.fs);
+        let edge = first + ((l.edge - first) / line).round() * line;
         if std::ptr::eq(std, l.std) {
             (l.sign, l.tip, l.blank, l.edge, l.misses, l.measured, l.idle) = (sign, tip, blank, edge, 0, true, 0);
         } else {
-            *l = Lock::new(std, sign, edge, tip, blank);
+            *l = Lock::new(t, std, sign, edge, tip, blank);
         }
         self.stats.acquisitions += 1;
     }
@@ -296,16 +335,18 @@ impl Decoder {
     /// Lines while the buffer holds them. Without hsyncs the line clock runs on at its last period (a flywheel), so
     /// noise still makes fields of snow and a returning signal lands back in place.
     fn lines(&mut self, out: &mut Vec<Field>) {
+        let t = self.t;
+        let (win, us) = (t.win, t.us);
         loop {
-            if self.lock.lost() && self.lock.edge - self.lock.detected >= ((ACQ / 2) << self.lock.idle) as f64 {
+            if self.lock.lost() && self.lock.edge - self.lock.detected >= ((t.acq / 2) << self.lock.idle) as f64 {
                 self.redetect();
             }
             let l = &mut self.lock;
             let std = l.std;
             let pred = l.edge + l.period;
-            let lo = (pred - self.b0 as f64) as usize - WIN;
+            let lo = (pred - self.b0 as f64) as usize - win;
             // Room for the line even if a wide search moves its edge half a line on.
-            if lo + WIN + (1.5 * l.period) as usize + 2 * WIN + 4 > self.buf.len() {
+            if lo + win + (1.5 * l.period) as usize + 2 * win + 4 > self.buf.len() {
                 return;
             }
             let v = &self.buf;
@@ -315,11 +356,11 @@ impl Decoder {
             // missing, it must stay low for an hsync's width, which noise rarely does.
             let strict = l.misses >= WIDE_AFTER;
             let mut found = None;
-            for i in (lo + 1..lo + 2 * WIN).filter(|_| l.measured) {
+            for i in (lo + 1..lo + 2 * win).filter(|_| l.measured) {
                 if s * v[i - 1] >= mid
                     && s * v[i] < mid
-                    && (i..i + LOW_RUN).filter(|&k| s * v[k] < mid).count() >= LOW_RUN * 4 / 5
-                    && (!strict || pulse_width(v, s, mid, i).is_some())
+                    && (i..i + t.low_run).filter(|&k| s * v[k] < mid).count() >= t.low_run * 4 / 5
+                    && (!strict || pulse_width(t.hsync, v, s, mid, i).is_some())
                 {
                     let (a, b) = (s * v[i - 1], s * v[i]);
                     found = Some((i - 1) as f64 + ((a - mid) / (a - b)) as f64 + self.b0 as f64);
@@ -330,7 +371,7 @@ impl Decoder {
                 Some(e) => {
                     let err = e - pred;
                     l.edge = pred + 0.3 * err;
-                    l.period = (l.period + 0.01 * err).clamp(std.line - 0.4 * US, std.line + 0.4 * US);
+                    l.period = (l.period + 0.01 * err).clamp(l.nominal - 0.4 * us, l.nominal + 0.4 * us);
                     if l.lost() {
                         self.stats.acquisitions += 1;
                     }
@@ -340,7 +381,7 @@ impl Decoder {
                 None => {
                     // A pulse elsewhere in the line moves the clock there, but it still counts as a miss until the
                     // next line finds its hsync where this one predicts.
-                    let wide = (l.measured && l.misses >= WIDE_AFTER).then(|| hsync_near(v, s, mid, pred - self.b0 as f64, l.period));
+                    let wide = (l.measured && l.misses >= WIDE_AFTER).then(|| hsync_near(t.hsync, v, s, mid, pred - self.b0 as f64, l.period));
                     l.edge = wide.flatten().map_or(pred, |e| e + self.b0 as f64);
                     l.misses += 1;
                     if l.misses == LOST_AFTER + 1 {
@@ -350,7 +391,6 @@ impl Decoder {
             }
             self.stats.lines += 1;
             let e0 = l.edge - self.b0 as f64;
-            let us = FS / 1e6;
             let at = |t_us: f64| (e0 + t_us * us) as usize;
             let low = |a: usize, b: usize| (a..b).filter(|&k| s * v[k] < mid).count() as f32 / (b - a) as f32;
             let half = l.period / us / 2.0;
@@ -396,11 +436,12 @@ impl Decoder {
                 let row = n.wrapping_sub(std.skip[f.parity as usize]);
                 if row < std.lines {
                     let frac = std.sync / (l.blank - l.tip);
-                    let step = std.active_width * us / WIDTH as f64 * l.period / std.line;
+                    let step = std.active_width * us / WIDTH as f64 * l.period / l.nominal;
                     let t0 = e0 + std.active_start * us + 0.5 * step;
                     // The line from its burst to past its active end, black-referenced, sign-corrected.
-                    let i0 = (e0 + std.porch.0 * us) as usize - 2 * chroma::DELAY;
-                    let i1 = (t0 + WIDTH as f64 * step) as usize + 2 * chroma::DELAY;
+                    let delay = chroma::delay(t.rate);
+                    let i0 = (e0 + std.porch.0 * us) as usize - 2 * delay;
+                    let i1 = (t0 + WIDTH as f64 * step) as usize + 2 * delay;
                     self.seg.clear();
                     self.seg.extend(v[i0..i1].iter().map(|x| s * x - l.blank));
                     // Noise on the sync tip, through the luma filter.
@@ -429,7 +470,7 @@ impl Decoder {
                         }));
                         l.prev_seg.0.clone_from(&self.seg);
                         l.prev_seg.1 = off;
-                        let b0 = 2 * chroma::DELAY;
+                        let b0 = 2 * delay;
                         c.line(comb, self.b0 + i0 as u64, b0..b0 + ((std.porch.1 - std.porch.0) * us) as usize, ln);
                         // Colour gain from the burst (nominally 20 % of black to white); no colour without one.
                         if c.burst.norm() * frac > 0.05 && l.misses == 0 {
@@ -452,9 +493,9 @@ impl Decoder {
                         let uv = &mut self.uv;
                         uv.clear();
                         uv.extend((0..WIDTH / 2).map(|q| {
-                            let t = (t0 + (2 * q) as f64 * step + 0.5 * step - chroma::DELAY as f64) / chroma::DEC as f64;
-                            let j = t as usize;
-                            let w = (t - j as f64) as f32;
+                            let x = (t0 + (2 * q) as f64 * step + 0.5 * step - delay as f64) / chroma::dec(t.rate) as f64;
+                            let j = x as usize;
+                            let w = (x - j as f64) as f32;
                             (ln.uv[j] * (1.0 - w) + ln.uv[j + 1] * w) * acc
                         }));
                         // An FM click is a jump far steeper than any picture edge; it rings through the chroma band
@@ -462,7 +503,7 @@ impl Decoder {
                         let a0 = (t0 as usize).max(1);
                         let a1 = ((t0 + WIDTH as f64 * step) as usize).min(self.seg.len());
                         let jump = self.seg[a0 - 1..a1].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
-                        let click = jump * frac > CLICK;
+                        let click = jump * frac > t.click;
                         if click {
                             f.clicks += 1;
                         }
@@ -498,21 +539,21 @@ impl Decoder {
 }
 
 /// The width of the low pulse starting at v[i], if it is an hsync's (3.5 to 6 µs).
-fn pulse_width(v: &[f32], s: f32, mid: f32, i: usize) -> Option<usize> {
-    let end = (i + HSYNC.end() + 1).min(v.len());
+fn pulse_width(hsync: (usize, usize), v: &[f32], s: f32, mid: f32, i: usize) -> Option<usize> {
+    let end = (i + hsync.1 + 1).min(v.len());
     let w = (i..end).find(|&k| s * v[k] >= mid).unwrap_or(end) - i;
-    HSYNC.contains(&w).then_some(w)
+    (hsync.0..=hsync.1).contains(&w).then_some(w)
 }
 
 /// The falling edge of an hsync-wide pulse within half a line of pred, the one nearest it.
-fn hsync_near(v: &[f32], s: f32, mid: f32, pred: f64, period: f64) -> Option<f64> {
+fn hsync_near(hsync: (usize, usize), v: &[f32], s: f32, mid: f32, pred: f64, period: f64) -> Option<f64> {
     let lo = (pred - period / 2.0).max(1.0) as usize;
-    let hi = ((pred + period / 2.0) as usize).min(v.len().saturating_sub(HSYNC.end() + 1));
+    let hi = ((pred + period / 2.0) as usize).min(v.len().saturating_sub(hsync.1 + 1));
     let mut best: Option<f64> = None;
     let mut i = lo;
     while i < hi {
         if s * v[i - 1] >= mid && s * v[i] < mid {
-            let w = pulse_width(v, s, mid, i);
+            let w = pulse_width(hsync, v, s, mid, i);
             if w.is_some() {
                 let (a, b) = (s * v[i - 1], s * v[i]);
                 let e = (i - 1) as f64 + ((a - mid) / (a - b)) as f64;
@@ -525,4 +566,55 @@ fn hsync_near(v: &[f32], s: f32, mid: f32, pred: f64, period: f64) -> Option<f64
         i += 1;
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NTSC colour bars as the discriminator would give them (MHz, 3 MHz from blanking to white), at rate.
+    fn bars(rate: Rate, seconds: f64) -> Vec<f32> {
+        let (fs, h, fsc) = (rate.fs(), 63.555_556e-6, 3_579_545.45);
+        let rgb = [(0.75, 0.75, 0.75), (0.75, 0.75, 0.0), (0.0, 0.75, 0.75), (0.0, 0.75, 0.0), (0.75, 0.0, 0.75), (0.75, 0.0, 0.0), (0.0, 0.0, 0.75)];
+        (0..(fs * seconds) as usize)
+            .map(|k| {
+                let t = k as f64 / fs;
+                let half = (t / (h / 2.0)) as usize % 1050;
+                let (tl, w) = (t % h, 2.0 * std::f64::consts::PI * fsc * t);
+                let ire = if (6..12).contains(&half) || (531..537).contains(&half) {
+                    if t % (h / 2.0) < h / 2.0 - 4.7e-6 { -40.0 } else { 0.0 }
+                } else if tl < 4.7e-6 {
+                    -40.0
+                } else if (5.3e-6..7.8e-6).contains(&tl) {
+                    -20.0 * w.sin()
+                } else if (9.4e-6..62e-6).contains(&tl) {
+                    let (r, g, b) = rgb[((tl - 9.4e-6) / 52.6e-6 * 7.0) as usize];
+                    let y = 0.299 * r + 0.587 * g + 0.114 * b;
+                    7.5 + 92.5 * y + 92.5 * (0.492 * (b - y) * w.sin() + 0.877 * (r - y) * w.cos())
+                } else {
+                    0.0
+                };
+                (0.03 * ire) as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn locks_ntsc_at_either_rate() {
+        for rate in [Rate::MS10, Rate::MS20] {
+            let x = bars(rate, 0.2);
+            let (mut dec, mut out) = (Decoder::new(rate), vec![]);
+            for c in x.chunks(20_000) {
+                dec.push(c, &mut out);
+            }
+            assert!(out.len() >= 8, "{rate:?}: {} fields", out.len());
+            let f = &out[out.len() - 2];
+            assert_eq!(f.std.name, "NTSC");
+            assert!(f.locked > 230, "{rate:?}: {} lines locked", f.locked);
+            // The yellow bar's centre: high luma, low Cb.
+            let (row, col) = (120, 720 * 3 / 14);
+            assert!(f.y[row * 720 + col] > 150, "{rate:?}: Y {}", f.y[row * 720 + col]);
+            assert!(f.cb[row * 360 + col / 2] < 100, "{rate:?}: Cb {}", f.cb[row * 360 + col / 2]);
+        }
+    }
 }

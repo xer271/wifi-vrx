@@ -3,12 +3,13 @@
 //!
 //! Analog decodes at 20 or 40 MS/s. While analog has no lock, a cyclic-prefix detector looks for digital video (it works
 //! at 20 MS/s too); on finding it, the status asks for 40 MS/s (`"want":"digital"`), which the server passes to
-//! wvrx-iq, and the digital video decoder takes over until its lock is lost.
+//! wvrx-iq, and the digital video decoder takes over until its lock is lost. WVRX_VIDEO_RATE=20 runs the analog video after
+//! the discriminator at 20 MS/s instead of 10.
 //!
 //!   wvrx-iq --freq 5800 | wvrx-live | ffplay -f rawvideo -pixel_format yuv420p -video_size 1280x720 -framerate 60 -
 
 use wvrx::analog::{
-    demod::{Demod, Halfband},
+    demod::{Demod, Halfband, Rate},
     post::Post,
     video::{self, NTSC, Standard},
 };
@@ -34,6 +35,7 @@ const DIGITAL_LOST: f64 = 0.5;
 const DIGITAL_BACKOFF: f64 = 10.0;
 
 struct Analog {
+    rate: Rate,
     dec: video::Decoder,
     post: Post,
     std: &'static Standard,
@@ -60,11 +62,11 @@ struct Block {
 
 /// Reading, DC, NCO and the FM discriminator, on a thread of their own so a stream can spread over two efficiency
 /// cores. Blocks come back on `free` for reuse.
-fn front_end(tx: SyncSender<Block>, free: Receiver<Block>, analog: Arc<AtomicBool>) {
+fn front_end(tx: SyncSender<Block>, free: Receiver<Block>, analog: Arc<AtomicBool>, rate: Rate) {
     wvrx::qos::from_env();
     let mut stdin = std::io::stdin().lock();
     let (mut raw, mut z) = (vec![], vec![]);
-    let (mut hb, mut dm) = (Halfband::new(), Demod::new());
+    let (mut hb, mut dm) = (Halfband::new(), Demod::new(rate));
     let mut bb = Baseband::new();
     let mut generation = None;
     loop {
@@ -80,7 +82,7 @@ fn front_end(tx: SyncSender<Block>, free: Receiver<Block>, analog: Arc<AtomicBoo
         let t0 = Instant::now();
         if generation != Some(h.generation) {
             generation = Some(h.generation);
-            (hb, dm) = (Halfband::new(), Demod::new());
+            (hb, dm) = (Halfband::new(), Demod::new(rate));
         }
         bb.push(&h, &mut b.iq);
         b.f.clear();
@@ -108,7 +110,8 @@ fn main() {
     let video_out = !stdout.is_terminal();
     let mut out = stdout.lock();
     let (mut fields, mut frames) = (vec![], vec![]);
-    let mut an = Analog { dec: video::Decoder::new(), post: Post::new(), std: &NTSC };
+    let rate = Rate::from_env();
+    let mut an = Analog { rate, dec: video::Decoder::new(rate), post: Post::new(), std: &NTSC };
     an.post.tnr = std::env::var("WVRX_TNR").map_or(true, |v| v != "0");
     let mut digital: Option<digital::stream::Decoder> = None;
     let mut generation = None;
@@ -132,7 +135,7 @@ fn main() {
     let (free_tx, free_rx) = channel();
     std::thread::spawn({
         let a = analog_on.clone();
-        move || front_end(tx, free_rx, a)
+        move || front_end(tx, free_rx, a, rate)
     });
     while let Ok(b) = rx.recv() {
         let (h, iq) = (b.h, &b.iq);
@@ -270,7 +273,7 @@ fn stamp(d: &mut [u8]) {
 fn status(an: &Analog, mode: &str, want: &str, score: f32, digital_mode: &str, sec: &Second, drops: u64, cpu: Duration) {
     let s = &an.dec.stats;
     eprintln!(
-        "{{\"mode\":\"{mode}\",\"want\":\"{want}\",\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"digital_score\":{score:.2},\"digital_mode\":\"{digital_mode}\",\"digital_frames\":{},\"drops\":{drops},\"cpu\":{:.3},\"wait_ms\":{:.1}}}",
+        "{{\"mode\":\"{mode}\",\"want\":\"{want}\",\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"digital_score\":{score:.2},\"digital_mode\":\"{digital_mode}\",\"digital_frames\":{},\"drops\":{drops},\"cpu\":{:.3},\"wait_ms\":{:.1},\"video_rate\":{}}}",
         mode != "none",
         an.std.name,
         sec.fields,
@@ -280,6 +283,7 @@ fn status(an: &Analog, mode: &str, want: &str, score: f32, digital_mode: &str, s
         s.losses,
         sec.digital_frames,
         cpu.as_secs_f64(),
-        sec.wait.as_secs_f64() * 1e3 / sec.waited.max(1) as f64
+        sec.wait.as_secs_f64() * 1e3 / sec.waited.max(1) as f64,
+        an.rate.msps()
     );
 }
