@@ -1,7 +1,8 @@
 //! Decode a digital video capture. WVRX_BENCH=N repeats the decode N times and prints each stage's best time as a share
 //! of one core (ms of CPU per second of signal / 10). WVRX_STREAM=N runs the streaming decoder, N samples at a
 //! time. WVRX_RATE=20 first cuts a 40 MS/s capture to 20 MS/s, low-passed at WVRX_BW MHz (default 9.5) as the
-//! adapter's own filter would, and streams that.
+//! adapter's own filter would, and streams that. WVRX_CONCEAL=off|bin|damage picks the concealment (damage by default);
+//! with damage, OUTDIR also gets each frame's per-block expected damage (f*.damage.bin, f32).
 
 use wvrx::digital::{
     codec,
@@ -46,18 +47,19 @@ fn decode(raw: &[C32], out: Option<&Path>, verbose: bool) -> [Duration; 9] {
         );
     }
     let mut frames = 0;
+    let mut codec = codec::Codec::new(codec::Conceal::from_env());
     for (i, &(a, b)) in runs.iter().enumerate() {
         let nxt = runs.get(i + 1).map(|r| r.0);
         let m = modes::detect(b - a, nxt.map(|n| n - a));
         if b + m.ndata > s.nsym() {
             break;
         }
-        let f = decode_frame(&spec, a, b, nxt, m);
+        let f = decode_frame(&spec, a, b, nxt, m, codec.conceal == codec::Conceal::Damage);
         for k in 0..4 {
             t[4 + k] += f.stages[k];
         }
         tm = Instant::now();
-        let pic = codec::decode_picture(m, &f.slots, true);
+        let pic = codec.picture(m, &f.slots, &f.doubt);
         lap(&mut t, 8, &mut tm);
         emit(frames, &f, &pic, out, verbose);
         frames += 1;
@@ -69,8 +71,9 @@ fn emit(frames: usize, f: &FrameSlots, pic: &codec::Picture, out: Option<&Path>,
     let m = f.mode;
     if verbose {
         let noisy = f.slots.iter().filter(|&&v| v & 0x10 != 0).count();
+        let doubted = f.doubt.iter().filter(|&&v| v != 0).count();
         println!(
-            "frame {frames}: {} o0 {} rot {} hp0 {:.3} specials {:?} gap {} slots {} noisy {}",
+            "frame {frames}: {} o0 {} rot {} hp0 {:.3} specials {:?} gap {} slots {} noisy {} doubted {} concealed {} held {}",
             m.name,
             f.o0,
             f.rot,
@@ -78,7 +81,10 @@ fn emit(frames: usize, f: &FrameSlots, pic: &codec::Picture, out: Option<&Path>,
             f.specials,
             f.gap,
             f.slots.len(),
-            noisy
+            noisy,
+            doubted,
+            pic.concealed(),
+            pic.held
         );
     }
     if let Some(dir) = out {
@@ -88,6 +94,10 @@ fn emit(frames: usize, f: &FrameSlots, pic: &codec::Picture, out: Option<&Path>,
         std::fs::write(dir.join(format!("f{frames}.Y.bin")), le(&pic.y)).unwrap();
         std::fs::write(dir.join(format!("f{frames}.Cb.bin")), le(&pic.cb)).unwrap();
         std::fs::write(dir.join(format!("f{frames}.Cr.bin")), le(&pic.cr)).unwrap();
+        if !pic.damage.is_empty() {
+            let b: Vec<u8> = pic.damage.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(dir.join(format!("f{frames}.damage.bin")), b).unwrap();
+        }
         let width = if m.wide { pic.width * 16 / 12 } else { pic.width };
         write_ppm(&dir.join(format!("f{frames}.ppm")), pic, width);
     }

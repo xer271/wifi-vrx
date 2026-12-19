@@ -351,6 +351,100 @@ fn points(z: &Spec, o: i32, rot: C32, pts: &mut Vec<C32>) -> &'static [i16] {
     bins
 }
 
+/// A bit is in doubt below this log-likelihood ratio (about 1 in 21 wrong).
+const DOUBT_LLR: f32 = 3.0;
+
+/// Per bin, its noise variance after equalising and trim relative to a typical bin: |trim|^2 / |h|^2 over the median
+/// of the active bins, so cells in a channel notch are doubted even on a clean symbol.
+fn noise_factors(h: &Spec, trim: &Spec) -> [f32; N] {
+    let mut nf = [0f32; N];
+    let mut act = Vec::with_capacity(N);
+    for k in 0..N {
+        if is_active(k as i32 - 512) {
+            nf[k] = trim[k].norm_sqr() / h[k].norm_sqr().max(1e-12);
+            act.push(nf[k]);
+        }
+    }
+    let med = median(&mut act).max(1e-12);
+    nf.iter_mut().for_each(|v| *v /= med);
+    nf
+}
+
+/// Per-axis mean squared distance to the nearest level against the true noise sigma, for sigma on a log grid; the
+/// nearest level hides decision errors, so in heavy noise the measured error is well under the true variance.
+fn nearest_error_table() -> &'static [(f32, f32)] {
+    static T: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    T.get_or_init(|| {
+        const LV: [f64; 4] = [-2.0 * A as f64, -A as f64, A as f64, 2.0 * A as f64];
+        (0..160)
+            .map(|i| {
+                let sd = 0.003 * 1.04f64.powi(i);
+                let (steps, span) = (600, 7.0 * sd);
+                let (mut e, mut wsum) = (0f64, 0f64);
+                for s in 0..=steps {
+                    let n = -span + 2.0 * span * s as f64 / steps as f64;
+                    let w = (-0.5 * (n / sd).powi(2)).exp();
+                    for l0 in LV {
+                        e += w * LV.iter().map(|l| (l0 + n - l).powi(2)).fold(f64::MAX, f64::min);
+                    }
+                    wsum += 4.0 * w;
+                }
+                ((sd * sd) as f32, (e / wsum) as f32)
+            })
+            .collect()
+    })
+}
+
+/// True per-axis noise variance from the measured nearest-level error.
+fn true_variance(measured: f32) -> f32 {
+    let t = nearest_error_table();
+    match t.iter().position(|&(_, m)| m >= measured) {
+        Some(0) => measured,
+        Some(i) => {
+            let ((v0, m0), (v1, m1)) = (t[i - 1], t[i]);
+            v0 + (v1 - v0) * (measured - m0) / (m1 - m0)
+        }
+        None => t[t.len() - 1].0 * measured / t[t.len() - 1].1,
+    }
+}
+
+/// How much each bit of each point is in doubt, two bits per bit (b0 in bits 0-1): per axis, the sign bit (b0, b1) and the level bit (b2, b3), by the max-log
+/// LLR against the symbol's noise scaled by each bin's factor.
+fn doubts(pts: &[C32], bins: &[i16], nf: &[f32; N], out: &mut Vec<u8>) {
+    // Every third point is plenty for the noise, and keeps the median cheap.
+    let near = |x: f32| {
+        let a = x.abs();
+        let d = if a < 1.5 * A { a - A } else { a - 2.0 * A };
+        d * d
+    };
+    let mut e = Vec::with_capacity(pts.len() / 3 + 1);
+    for (p, &b) in pts.iter().zip(bins).step_by(3) {
+        let f = nf[ix(b as i32)];
+        if f < 3.0 {
+            e.push((near(p.re) + near(p.im)) / f);
+        }
+    }
+    // The median (as for chi-squared with two degrees of freedom), as a few far-off points (interference, a faded bin)
+    // would swell the mean.
+    let measured = if e.is_empty() { 1.0 } else { median(&mut e) / (2.0 * std::f32::consts::LN_2) };
+    let var = true_variance(measured);
+    // Per axis, the sign bit's and the level bit's doubt: 0 for an LLR of DOUBT_LLR or more, 1, 2, 3 below 3, 2, 1.
+    let lvl = |llr: f32| (llr < DOUBT_LLR) as u8 + (llr < DOUBT_LLR - 1.0) as u8 + (llr < DOUBT_LLR - 2.0) as u8;
+    let axis = |x: f32, inv: f32| -> (u8, u8) {
+        let a = x.abs();
+        let near = (a - A) * (a - A);
+        let outer = (a - 2.0 * A) * (a - 2.0 * A);
+        let opp = (a + A) * (a + A);
+        (lvl((opp - near.min(outer)) * inv), lvl((near - outer).abs() * inv))
+    };
+    let inv_var = 1.0 / (2.0 * var);
+    out.extend(pts.iter().zip(bins).map(|(p, &b)| {
+        let inv = inv_var / nf[ix(b as i32)];
+        let ((sr, lr), (si, li)) = (axis(p.re, inv), axis(p.im, inv));
+        sr | si << 2 | lr << 4 | li << 6
+    }));
+}
+
 pub struct FrameSlots {
     pub mode: &'static Mode,
     pub o0: i32,
@@ -360,13 +454,16 @@ pub struct FrameSlots {
     pub gap: usize,
     /// One slot per byte: bits b0..b3 in bits 0..3, bit 4 set if the slot is on a noisy bin, bit 5 if it wasn't sent.
     pub slots: Vec<u8>,
+    /// Per slot, two bits per slot bit (b_i in bits 2i, 2i + 1): 0 if sure, 1 to 3 as its LLR falls below 3, 2, 1.
+    pub doubt: Vec<u8>,
     /// Time in each stage: FFTs, channel and equalizer, trim, slots.
     pub stages: [Duration; 4],
 }
 
 /// The frame whose training run is symbols a..b (b the first data symbol); nxt is the next run's first symbol.
 /// spec: every symbol's spectrum, as Sync::spectra gives them.
-pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'static Mode) -> FrameSlots {
+/// With `doubt`, also each slot's doubt levels.
+pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'static Mode, doubt: bool) -> FrameSlots {
     let nd = m.ndata;
     let nt = b - 1 - (a + 1);
     let xi = nxt.map(|n| n - 2);
@@ -455,12 +552,16 @@ pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'
         specials: vec![],
         gap: 0,
         slots: Vec::with_capacity((nd + 1) * MAX_PTS),
+        doubt: Vec::with_capacity((nd + 1) * MAX_PTS),
         stages: [Duration::ZERO; 4],
     };
     let mut slot_bin: Vec<i16> = Vec::with_capacity((nd + 1) * MAX_PTS);
     let mut err = vec![0f32; N * ecap];
     let mut errn = vec![0usize; N];
     let mut entry = 0;
+    let mut nf = noise_factors(&h, &trim);
+    // Doubts wait for the per-bin errors: the points of each symbol, and where they start.
+    let (mut all_pts, mut starts) = (Vec::new(), Vec::new());
     for j in 0..=nd {
         let (z, off) = if j < nd { (&e[j], offsets[j]) } else { (&x, x_off) };
         if j == nd {
@@ -497,6 +598,10 @@ pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'
         entry += 1;
         let scr = &tables().scr;
         f.slots.extend(pts.iter().zip(scr).map(|(&p, &sc)| slot_bits(p, sc)));
+        if doubt {
+            starts.push((all_pts.len(), f.slots.len() - pts.len()));
+            all_pts.extend_from_slice(&pts);
+        }
         slot_bin.extend_from_slice(bins);
     }
     let mut med = [0f32; N];
@@ -507,14 +612,70 @@ pub fn decode_frame(spec: &[Spec], a: usize, b: usize, nxt: Option<usize>, m: &'
             meds.push(med[k]);
         }
     }
-    let limit = 3.0 * median(&mut meds);
+    let frame_med = median(&mut meds);
+    let limit = 3.0 * frame_med;
     for (sl, &bin) in f.slots.iter_mut().zip(&slot_bin) {
         let k = ix(bin as i32);
         if *sl & 0x20 == 0 && errn[k] > 0 && med[k] > limit {
             *sl |= 0x10;
         }
     }
+    if doubt {
+        // A bin's measured error too: carriers past the adapter's filter edge are noise that trim scaled to unit
+        // power, so the channel alone doesn't mark them.
+        let tv = |m: f32| true_variance(m / (2.0 * std::f32::consts::LN_2));
+        let base = tv(frame_med).max(1e-9);
+        for k in 0..N {
+            if errn[k] > 0 {
+                nf[k] = nf[k].max(tv(med[k]) / base);
+            }
+        }
+        f.doubt.resize(f.slots.len(), 0);
+        for (i, &(p0, s0)) in starts.iter().enumerate() {
+            let p1 = starts.get(i + 1).map_or(all_pts.len(), |s| s.0);
+            let mut d = Vec::with_capacity(p1 - p0);
+            doubts(&all_pts[p0..p1], &slot_bin[s0..s0 + p1 - p0], &nf, &mut d);
+            f.doubt[s0..s0 + p1 - p0].copy_from_slice(&d);
+        }
+    }
     lap(&mut st, 3);
     f.stages = st;
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_level_error_is_undone() {
+        // Small noise: nearest-level error is the noise; heavy noise: it hides most of it.
+        assert!((true_variance(1e-4) / 1e-4 - 1.0).abs() < 0.02);
+        let t = nearest_error_table();
+        assert!(t.windows(2).all(|w| w[1].1 > w[0].1));
+        let (v, m) = t[120];
+        assert!(m < 0.8 * v && (true_variance(m) / v - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn doubt_follows_distance_to_the_decision_and_the_bin() {
+        let mut nf = [1f32; N];
+        nf[ix(100)] = 500.0;
+        let bins = [-200i16, -100, 100, 300];
+        // A clean point, a point on the sign boundary, a clean point in a notch, a point on the level boundary.
+        let mut pts = vec![C32::new(A, 2.0 * A), C32::new(0.0, A), C32::new(A, -A), C32::new(1.5 * A, A)];
+        // Pad with clean points so the symbol's noise is small.
+        let mut b2 = bins.to_vec();
+        for i in 0..300 {
+            pts.push(C32::new(A + 0.01 * ((i % 7) as f32 - 3.0), -2.0 * A));
+            b2.push(200);
+        }
+        let mut out = vec![];
+        doubts(&pts, &b2, &nf, &mut out);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[1] & 3, 3, "re sign at 0 is a coin toss");
+        assert_ne!(out[2], 0, "a notch bin is doubted");
+        assert_eq!(out[3] >> 4 & 3, 3, "re level on its threshold");
+        assert_eq!(out[3] & 3, 0, "re sign is sure");
+    }
 }

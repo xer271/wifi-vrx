@@ -35,55 +35,149 @@ fn scaled(v: i32, step: i32, shift: u32) -> i32 {
     (v * step * (1 << shift) + 128) >> 8
 }
 
-/// A block's bits, MSB first in one word (at most 92 of them); bits past the block's end read as 0.
+/// A block's bits, MSB first in one word (at most 92 of them); bits past the block's end read as 0. With doubt flags,
+/// it also adds up the damage the doubted bits are expected to do: `e2`, the squared coefficient error in pixel levels.
 struct Bits {
     w: u128,
+    /// Each bit's doubt level (0 to 3), its low and high bits.
+    d: u128,
+    dh: u128,
     n: usize,
     p: usize,
+    e2: f32,
 }
 
+/// Packs 2-bit fields of each slot as the codec reads them: HP (b0, b1) of every slot, then LP (b2, b3), b0 and b2
+/// first.
+fn pack(slots: &[u8]) -> u128 {
+    let mut w = 0u128;
+    let mut k = 0;
+    for half in 0..2 {
+        for &s in slots {
+            let v = (s >> (2 * half)) & 3;
+            w |= (((v & 1) << 1 | v >> 1) as u128) << (126 - k);
+            k += 2;
+        }
+    }
+    w
+}
+
+/// A slot's doubt byte (2 bits per slot bit) split into the levels' low bits and high bits, a slot bit each.
+const LEVEL_BITS: [(u8, u8); 256] = {
+    let mut t = [(0u8, 0u8); 256];
+    let mut v = 0usize;
+    while v < 256 {
+        let (mut lo, mut hi, mut b) = (0u8, 0u8, 0);
+        while b < 4 {
+            lo |= (((v >> (2 * b)) & 1) << b) as u8;
+            hi |= (((v >> (2 * b + 1)) & 1) << b) as u8;
+            b += 1;
+        }
+        t[v] = (lo, hi);
+        v += 1;
+    }
+    t
+};
+
 impl Bits {
-    /// HP bits (b0, b1) of each slot, then LP bits (b2, b3), b0 and b2 first.
-    fn new(slots: &[u8]) -> Self {
-        let mut w = 0u128;
-        let mut k = 0;
-        for half in 0..2 {
-            for &s in slots {
-                let v = (s >> (2 * half)) & 3;
-                w |= (((v & 1) << 1 | v >> 1) as u128) << (126 - k);
-                k += 2;
+    fn new(slots: &[u8], doubt: Option<&[u8]>) -> Self {
+        let (mut d, mut dh) = (0, 0);
+        if let Some(doubt) = doubt.filter(|d| d.iter().any(|&v| v != 0)) {
+            // Both halves of the levels in one pass, as pack lays out the data bits.
+            let n = doubt.len();
+            for (i, &v) in doubt.iter().enumerate() {
+                let (lo, hi) = LEVEL_BITS[v as usize];
+                let (a, b) = (126 - 2 * i, 126 - 2 * (n + i));
+                let f = |x: u8, s: u32| -> u128 { ((x >> s & 1) << 1 | x >> (s + 1) & 1) as u128 };
+                d |= f(lo, 0) << a | f(lo, 2) << b;
+                dh |= f(hi, 0) << a | f(hi, 2) << b;
             }
         }
-        Bits { w, n: 4 * slots.len(), p: 0 }
+        Bits { w: pack(slots), d, dh, n: 4 * slots.len(), p: 0, e2: 0.0 }
+    }
+
+    fn take(word: u128, p: usize, w: usize) -> u128 {
+        if w == 0 || p >= 128 { 0 } else { (word << p) >> (128 - w) }
+    }
+
+    /// The next w bits doubted at level 1, 2 and 3, LSB the last bit.
+    #[inline]
+    fn levels(&self, w: usize) -> Option<[u32; 3]> {
+        if self.d | self.dh == 0 {
+            return None;
+        }
+        let (lo, hi) = (Self::take(self.d, self.p, w) as u32, Self::take(self.dh, self.p, w) as u32);
+        if lo | hi == 0 {
+            return None;
+        }
+        Some([lo & !hi, hi & !lo, lo & hi])
     }
 
     fn rd(&mut self, w: usize) -> i32 {
-        if w == 0 {
-            return 0;
-        }
-        let v = if self.p >= 128 { 0 } else { ((self.w << self.p) >> (128 - w)) as i32 };
+        let v = Self::take(self.w, self.p, w) as i32;
         self.p += w;
         v
     }
 
+    /// A header field: a wrong bit garbles the rest of the block, which costs HEADER_COST.
+    fn hd(&mut self, w: usize) -> i32 {
+        if let Some(m) = self.levels(w) {
+            let e: f32 = (0..3).map(|i| P_WRONG[i + 1] * m[i].count_ones() as f32).sum();
+            self.e2 += e * (8.0 * HEADER_COST) * (8.0 * HEADER_COST);
+        }
+        self.rd(w)
+    }
+
+    /// A magnitude, and the expected squared error of its doubted bits by place value.
+    fn mag(&mut self, w: usize) -> (i32, f32) {
+        let dv = self.levels(w).map_or(0.0, |m| (0..3).map(|i| P_WRONG[i + 1] * squares(m[i]) as f32).sum());
+        (self.rd(w), dv)
+    }
+
     /// n magnitudes of width w.
-    fn same(&mut self, w: usize, vals: &mut [i32]) {
-        for v in vals.iter_mut() {
-            *v = self.rd(w);
+    fn same(&mut self, w: usize, vals: &mut [i32], dv: &mut [f32]) {
+        for (v, d) in vals.iter_mut().zip(dv.iter_mut()) {
+            (*v, *d) = self.mag(w);
         }
     }
 
+    /// n signs: the values and each one's chance of being wrong (LSB is the last value).
+    fn signs(&mut self, n: usize) -> (i32, [f32; 8]) {
+        let mut p = [0f32; 8];
+        if let Some(m) = self.levels(n) {
+            for i in 0..3 {
+                let mut b = m[i];
+                while b != 0 {
+                    p[b.trailing_zeros() as usize] = P_WRONG[i + 1];
+                    b &= b - 1;
+                }
+            }
+        }
+        (self.rd(n), p)
+    }
+
     /// n values of one group with one width: the signs, then the magnitudes.
-    fn group(&mut self, w: usize, vals: &mut [i32]) {
-        let signs = self.rd(vals.len());
-        self.same(w, vals);
-        sign(signs, vals);
+    fn group(&mut self, w: usize, vals: &mut [i32], dv: &mut [f32]) {
+        let s = self.signs(vals.len());
+        self.same(w, vals, dv);
+        sign(s, vals, dv);
     }
 }
 
-fn sign(signs: i32, vals: &mut [i32]) {
+/// Sum of 4^j over the set bits j of m (m under 16 bits): the bits spread to every other place.
+fn squares(m: u32) -> u32 {
+    let mut x = m & 0xffff;
+    x = (x | x << 8) & 0x00ff_00ff;
+    x = (x | x << 4) & 0x0f0f_0f0f;
+    x = (x | x << 2) & 0x3333_3333;
+    (x | x << 1) & 0x5555_5555
+}
+
+/// Applies the signs; a wrong sign costs twice the value.
+fn sign((signs, wrong): (i32, [f32; 8]), vals: &mut [i32], dv: &mut [f32]) {
     let n = vals.len();
-    for (i, v) in vals.iter_mut().enumerate() {
+    for (i, (v, d)) in vals.iter_mut().zip(dv.iter_mut()).enumerate() {
+        *d += wrong[n - 1 - i] * 4.0 * (*v * *v) as f32;
         if signs >> (n - 1 - i) & 1 != 0 {
             *v = -*v;
         }
@@ -92,8 +186,10 @@ fn sign(signs: i32, vals: &mut [i32]) {
 
 type Block = [[i32; 8]; 8];
 
-fn put(x: &mut Block, z0: usize, vals: &[i32], step: i32, shift: u32) {
+fn put(x: &mut Block, e2: &mut f32, z0: usize, vals: &[i32], dv: &[f32], step: i32, shift: u32) {
+    let q = step as f32 * (1 << shift) as f32 / 1024.0;
     for (i, &v) in vals.iter().enumerate() {
+        *e2 += dv[i] * q * q;
         if v != 0 {
             let zz = ZIGZAG[z0 + i];
             x[zz[0] as usize][zz[1] as usize] = scaled(v, step, shift);
@@ -107,69 +203,77 @@ fn start_shift(p: usize, lo: usize) -> u32 {
 
 fn luma_coeffs(r: &mut Bits, x: &mut Block) {
     *x = [[0; 8]; 8];
-    let h = r.rd(6) as usize;
+    r.e2 = 0.0;
+    let h = r.hd(6) as usize;
     let (d, w) = (HEAD[h][0] as usize, HEAD[h][1] as usize);
-    let w2 = r.rd(3) as usize;
-    let g3 = r.rd(4) as usize;
+    let w2 = r.hd(3) as usize;
+    let g3 = r.hd(4) as usize;
     let (wa, wb) = (G3_PAIRS[g3][0] as usize, G3_PAIRS[g3][1] as usize);
-    let w4 = r.rd(3) as usize;
-    let w5 = r.rd(3) as usize;
-    let w6 = r.rd(2) as usize;
-    let mut v = [0i32; 8];
+    let w4 = r.hd(3) as usize;
+    let w5 = r.hd(3) as usize;
+    let w6 = r.hd(2) as usize;
+    let (mut v, mut dv) = ([0i32; 8], [0f32; 8]);
+    let mut e2 = 0f32;
     if d + w > 0 {
-        let signs = r.rd(4);
-        v[0] = r.rd(d);
-        r.same(w, &mut v[1..4]);
-        sign(signs, &mut v[..4]);
-        put(x, 0, &v[..4], LUMA_STEP[1], 0);
+        let s = r.signs(4);
+        (v[0], dv[0]) = r.mag(d);
+        r.same(w, &mut v[1..4], &mut dv[1..4]);
+        sign(s, &mut v[..4], &mut dv[..4]);
+        put(x, &mut e2, 0, &v[..4], &dv[..4], LUMA_STEP[1], 0);
     }
     if w2 > 0 {
-        r.group(w2, &mut v[..4]);
-        put(x, 4, &v[..4], LUMA_STEP[2], 0);
+        r.group(w2, &mut v[..4], &mut dv[..4]);
+        put(x, &mut e2, 4, &v[..4], &dv[..4], LUMA_STEP[2], 0);
     }
     if wa + wb > 0 {
         let shift = start_shift(r.p, 39);
-        let signs = r.rd(4);
-        r.same(wa, &mut v[..2]);
-        r.same(wb, &mut v[2..4]);
-        sign(signs, &mut v[..4]);
-        put(x, 8, &v[..4], LUMA_STEP[3], shift);
+        let s = r.signs(4);
+        r.same(wa, &mut v[..2], &mut dv[..2]);
+        r.same(wb, &mut v[2..4], &mut dv[2..4]);
+        sign(s, &mut v[..4], &mut dv[..4]);
+        put(x, &mut e2, 8, &v[..4], &dv[..4], LUMA_STEP[3], shift);
     }
     if w4 > 0 {
         let shift = start_shift(r.p, 39);
-        r.group(w4, &mut v[..4]);
-        put(x, 12, &v[..4], LUMA_STEP[4], shift);
+        r.group(w4, &mut v[..4], &mut dv[..4]);
+        put(x, &mut e2, 12, &v[..4], &dv[..4], LUMA_STEP[4], shift);
     }
     if w5 > 0 {
         let shift = start_shift(r.p, 49);
-        r.group(w5, &mut v[..8]);
-        put(x, 16, &v[..8], LUMA_STEP[5], shift);
+        r.group(w5, &mut v[..8], &mut dv[..8]);
+        put(x, &mut e2, 16, &v[..8], &dv[..8], LUMA_STEP[5], shift);
     }
     if w6 > 0 {
-        r.group(w6, &mut v[..8]);
-        put(x, 24, &v[..8], LUMA_STEP[6], 0);
+        r.group(w6, &mut v[..8], &mut dv[..8]);
+        put(x, &mut e2, 24, &v[..8], &dv[..8], LUMA_STEP[6], 0);
     }
+    r.e2 += e2;
 }
 
 fn chroma_coeffs(r: &mut Bits, x: &mut Block) {
     *x = [[0; 8]; 8];
-    let h = r.rd(5) as usize;
+    r.e2 = 0.0;
+    let h = r.hd(5) as usize;
     let (d, w) = (HEAD[h][0] as usize, HEAD[h][1] as usize);
-    let w2 = r.rd(3) as usize;
+    let w2 = r.hd(3) as usize;
     r.rd(2); // bits 8-9: not needed to decode
-    let mut v = [0i32; 8];
-    let signs = r.rd(4);
-    v[0] = r.rd(d);
-    r.same(w, &mut v[1..4]);
-    sign(signs, &mut v[..4]);
+    let (mut v, mut dv) = ([0i32; 8], [0f32; 8]);
+    let s = r.signs(4);
+    (v[0], dv[0]) = r.mag(d);
+    r.same(w, &mut v[1..4], &mut dv[1..4]);
+    sign(s, &mut v[..4], &mut dv[..4]);
     let mut n = 4;
     if w2 > 0 && r.p < r.n {
-        r.group(w2, &mut v[4..8]);
+        r.group(w2, &mut v[4..8], &mut dv[4..8]);
         n = 8;
     }
+    let mut e2 = 0f32;
     for z in 0..n {
         x[ZIGZAG[z][0] as usize][ZIGZAG[z][1] as usize] = scaled(v[z], CHROMA_STEP[z], 0);
+        let q = CHROMA_STEP[z] as f32 / 1024.0;
+        e2 += dv[z] * q * q;
     }
+    r.e2 += e2;
 }
 
 // The orthonormal 8x8 IDCT in integers, libjpeg's jidctint: Q2 coefficients in, rounded output plus a bias.
@@ -347,6 +451,7 @@ fn idct(x: &Block, out: &mut [i16], stride: usize, bias: i32) {
     }
 }
 
+#[derive(Clone)]
 pub struct Picture {
     pub width: usize,
     pub height: usize,
@@ -354,74 +459,272 @@ pub struct Picture {
     pub y: Vec<i16>,
     pub cb: Vec<i16>,
     pub cr: Vec<i16>,
+    /// Records that took the record above.
     pub missing: Vec<bool>,
+    /// 8x8 blocks (luma and chroma) shown from the previous picture.
+    pub held: usize,
+    /// Per record (luma 0, luma 1, Cb, Cr) with Damage: each block's expected RMS damage in pixel levels; negated
+    /// (and at most -0.001) if the block was held.
+    pub damage: Vec<f32>,
 }
 
-/// A record that can't be decoded: a slot not sent (the gap rule), or with concealment a header slot on a noisy bin.
-fn bad_record(m: &Mode, slots: &[u8], row: usize, col: usize, conceal: bool) -> bool {
-    let l = m.luma;
-    let rec = 2 * l + 2 * m.chroma;
-    let s0 = rec * (m.cols * row + col);
-    if s0 + rec > slots.len() {
-        return true;
+impl Picture {
+    fn blank(m: &Mode) -> Self {
+        let (w, cw, h) = (16 * m.cols, 8 * m.cols, 8 * m.rows);
+        Picture {
+            width: w,
+            height: h,
+            y: vec![128; w * h],
+            cb: vec![0; cw * h],
+            cr: vec![0; cw * h],
+            missing: vec![false; m.rows * m.cols],
+            held: 0,
+            damage: vec![],
+        }
     }
-    if slots[s0..s0 + rec].iter().any(|&s| s & 0x20 != 0) {
-        return true;
+
+    pub fn concealed(&self) -> usize {
+        self.missing.iter().filter(|&&b| b).count()
     }
-    conceal && (0..HEADER_SLOTS).any(|i| (slots[s0 + i] | slots[s0 + l + i]) & 0x10 != 0)
 }
 
-pub fn decode_picture(m: &Mode, slots: &[u8], conceal: bool) -> Picture {
-    let (w, cw, h) = (16 * m.cols, 8 * m.cols, 8 * m.rows);
-    let mut p = Picture {
-        width: w,
-        height: h,
-        y: vec![128; w * h],
-        cb: vec![0; cw * h],
-        cr: vec![0; cw * h],
-        missing: vec![false; m.rows * m.cols],
-    };
-    let (l, c) = (m.luma, m.chroma);
-    let mut x: Block = [[0; 8]; 8];
-    for row in 0..m.rows {
+/// How a picture hides what didn't come through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conceal {
+    /// Nothing: a record that wasn't sent stays grey.
+    Off,
+    /// digitalrx's rule: a record that wasn't sent, or whose header slots are on a noisy bin, takes the record above.
+    Bin,
+    /// Per 8x8 block, the damage its doubted bits would do; over a limit, the block is shown from the previous
+    /// picture for a few pictures, and records that weren't sent are held longer. Falls back to `Bin` without a
+    /// previous picture.
+    Damage,
+}
+
+impl Conceal {
+    /// WVRX_CONCEAL=off|bin|damage; damage by default. WVRX_DAMAGE_LIMIT sets its limit.
+    pub fn from_env() -> Self {
+        match std::env::var("WVRX_CONCEAL").as_deref() {
+            Ok("off") => Conceal::Off,
+            Ok("bin") => Conceal::Bin,
+            _ => Conceal::Damage,
+        }
+    }
+}
+
+/// Chance a bit is wrong by its doubt level (LLR 2-3, 1-2, under 1).
+const P_WRONG: [f32; 4] = [0.0, 0.08, 0.18, 0.38];
+/// RMS damage in pixel levels of a block whose header is wrong.
+const HEADER_COST: f32 = 16.0;
+/// Expected RMS damage, in pixel levels, over which a block is held.
+pub const DAMAGE_LIMIT: f32 = 3.0;
+/// Pictures a block may be held in a row: luma, chroma, and either when it is ruined (or its record wasn't sent).
+const HOLD_LUMA: u8 = 2;
+const HOLD_CHROMA: u8 = 4;
+const HOLD_RUINED: u8 = 6;
+/// Change since the last picture (RMS pixel levels) of a neighbouring block over which the picture counts as moving
+/// there, and nothing is held.
+const MOTION: f32 = 10.0;
+/// Expected damage over which a block counts as ruined.
+const RUINED: f32 = 12.0;
+
+/// A block-codec decoder that keeps the last picture for concealment, and decodes a picture a record row at a time.
+pub struct Codec {
+    pub conceal: Conceal,
+    pub limit: f32,
+    prev: Option<Picture>,
+    /// Pictures in a row each 8x8 block has been held: per record, luma 0, luma 1, Cb, Cr.
+    age: Vec<u8>,
+    /// Per record of this picture, the most its freshly decoded, undamaged luma blocks changed since the last picture
+    /// (RMS pixel levels; negative if none was).
+    motion: Vec<f32>,
+}
+
+impl Codec {
+    pub fn new(conceal: Conceal) -> Self {
+        let limit = std::env::var("WVRX_DAMAGE_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(DAMAGE_LIMIT);
+        Codec { conceal, limit, prev: None, age: vec![], motion: vec![] }
+    }
+
+    pub fn start(&mut self, m: &Mode) -> Picture {
+        let p = Picture::blank(m);
+        if self.prev.as_ref().is_some_and(|q| q.width != p.width || q.height != p.height) {
+            self.prev = None;
+        }
+        self.age.resize(4 * m.rows * m.cols, 0);
+        self.motion.clear();
+        self.motion.resize(m.rows * m.cols, -1.0);
+        if self.prev.is_none() {
+            self.age.fill(0);
+        }
+        p
+    }
+
+    /// Slots (and doubt flags) of the whole picture so far must cover `row`; the rows above must be done.
+    pub fn row(&mut self, m: &Mode, slots: &[u8], doubt: &[u8], row: usize, p: &mut Picture) {
+        let (w, cw) = (p.width, p.width / 2);
+        let (l, c) = (m.luma, m.chroma);
+        let rec = 2 * l + 2 * c;
+        let damage = self.conceal == Conceal::Damage && self.prev.is_some();
+        let doubt = if damage && doubt.len() == slots.len() { Some(doubt) } else { None };
+        let mut x: Block = [[0; 8]; 8];
+        if damage && p.damage.is_empty() {
+            p.damage = vec![0.0; 4 * m.rows * m.cols];
+        }
         for col in 0..m.cols {
             let yb = 8 * row * w + 16 * col;
             let cbb = 8 * row * cw + 8 * col;
-            if bad_record(m, slots, row, col, conceal) {
-                p.missing[row * m.cols + col] = true;
+            let ri = m.cols * row + col;
+            let s0 = rec * ri;
+            let unsent = s0 + rec > slots.len() || slots[s0..s0 + rec].iter().any(|&s| s & 0x20 != 0);
+            let age = &mut self.age[4 * ri..4 * ri + 4];
+            if !damage {
+                let noisy = self.conceal != Conceal::Off
+                    && !unsent
+                    && (0..HEADER_SLOTS).any(|i| (slots[s0 + i] | slots[s0 + l + i]) & 0x10 != 0);
+                if unsent || noisy {
+                    p.missing[ri] = true;
+                    // A copy of the record above is no picture to hold.
+                    age.fill(HOLD_RUINED);
+                    continue;
+                }
+            }
+            // A moving picture around the record: a held block would be out of place.
+            let near = [(row > 0).then(|| ri - m.cols), (col > 0).then(|| ri - 1)];
+            let moving = near.iter().flatten().any(|&n| self.motion[n] > MOTION);
+            if unsent {
+                // Without a picture to hold, or held too long: the record above, as Bin does.
+                if !moving && age.iter().all(|&a| a < HOLD_RUINED) {
+                    hold(self.prev.as_ref().unwrap(), p, row, col, [true; 4]);
+                    age.iter_mut().for_each(|a| *a += 1);
+                } else {
+                    p.missing[ri] = true;
+                    age.fill(HOLD_RUINED);
+                }
                 continue;
             }
-            let s0 = (2 * l + 2 * c) * (m.cols * row + col);
-            for blk in 0..2 {
-                let mut r = Bits::new(&slots[s0 + blk * l..s0 + (blk + 1) * l]);
-                luma_coeffs(&mut r, &mut x);
-                idct(&x, &mut p.y[yb + 8 * blk..], w, 128);
+            let (mut held, mut ruined) = ([false; 4], false);
+            for blk in 0..4 {
+                let a = if blk < 2 { s0 + blk * l } else { s0 + 2 * l + (blk - 2) * c };
+                let n = if blk < 2 { l } else { c };
+                let mut r = Bits::new(&slots[a..a + n], doubt.map(|d| &d[a..a + n]));
+                if blk < 2 {
+                    luma_coeffs(&mut r, &mut x);
+                } else {
+                    chroma_coeffs(&mut r, &mut x);
+                }
+                let dmg = r.e2.sqrt() / 8.0;
+                if damage {
+                    p.damage[4 * ri + blk] = dmg;
+                }
+                let max = if dmg > RUINED { HOLD_RUINED } else if blk < 2 { HOLD_LUMA } else { HOLD_CHROMA };
+                if damage && dmg > self.limit && age[blk] < max && !moving {
+                    held[blk] = true;
+                    age[blk] += 1;
+                    p.damage[4 * ri + blk] = -dmg.max(0.001);
+                    continue;
+                }
+                age[blk] = 0;
+                if damage && dmg > RUINED {
+                    // Held as long as it may be, and still ruined (a dead carrier, every picture): the record above.
+                    ruined = true;
+                    break;
+                }
+                match blk {
+                    0 | 1 => {
+                        idct(&x, &mut p.y[yb + 8 * blk..], w, 128);
+                        if damage && dmg <= self.limit {
+                            let d = block_change(&p.y, &self.prev.as_ref().unwrap().y, yb + 8 * blk, w);
+                            self.motion[ri] = self.motion[ri].max(d);
+                        }
+                    }
+                    2 => idct(&x, &mut p.cb[cbb..], cw, 0),
+                    _ => idct(&x, &mut p.cr[cbb..], cw, 0),
+                }
             }
-            for k in 0..2 {
-                let a = s0 + 2 * l + k * c;
-                let mut r = Bits::new(&slots[a..a + c]);
-                chroma_coeffs(&mut r, &mut x);
-                let plane = if k == 0 { &mut p.cb } else { &mut p.cr };
-                idct(&x, &mut plane[cbb..], cw, 0);
+            if ruined {
+                // The copy may be held next time, so a block that is ruined every picture is refreshed from above
+                // every HOLD_RUINED + 1 pictures, and one that recovers shows as soon as it does.
+                p.missing[ri] = true;
+                age.fill(0);
+            } else if held.iter().any(|&h| h) {
+                hold(self.prev.as_ref().unwrap(), p, row, col, held);
             }
         }
-    }
-    // Concealment: a missing record takes the one above it.
-    for row in 1..m.rows {
-        for col in 0..m.cols {
-            if !p.missing[row * m.cols + col] {
-                continue;
-            }
-            for yy in 0..8 {
-                let d = (8 * row + yy) * w + 16 * col;
-                p.y.copy_within(d - 8 * w..d - 8 * w + 16, d);
-                let dc = (8 * row + yy) * cw + 8 * col;
-                p.cb.copy_within(dc - 8 * cw..dc - 8 * cw + 8, dc);
-                p.cr.copy_within(dc - 8 * cw..dc - 8 * cw + 8, dc);
-            }
+        if row > 0 {
+            above(m, p, row);
         }
     }
-    p
+
+    pub fn finish(&mut self, p: &Picture) {
+        if self.conceal == Conceal::Damage {
+            self.prev = Some(p.clone());
+        }
+    }
+
+    pub fn picture(&mut self, m: &Mode, slots: &[u8], doubt: &[u8]) -> Picture {
+        let mut p = self.start(m);
+        for row in 0..m.rows {
+            self.row(m, slots, doubt, row, &mut p);
+        }
+        self.finish(&p);
+        p
+    }
+}
+
+/// RMS difference of the 8x8 block at `o` between two planes.
+fn block_change(a: &[i16], b: &[i16], o: usize, stride: usize) -> f32 {
+    let mut s = 0i32;
+    for y in 0..8 {
+        for x in 0..8 {
+            let d = (a[o + y * stride + x] - b[o + y * stride + x]) as i32;
+            s += d * d;
+        }
+    }
+    (s as f32 / 64.0).sqrt()
+}
+
+/// Copies the chosen blocks of record (row, col) from the previous picture: luma 0, luma 1, Cb, Cr.
+fn hold(prev: &Picture, p: &mut Picture, row: usize, col: usize, which: [bool; 4]) {
+    let (w, cw) = (p.width, p.width / 2);
+    for yy in 0..8 {
+        for blk in 0..2 {
+            if which[blk] {
+                let d = (8 * row + yy) * w + 16 * col + 8 * blk;
+                p.y[d..d + 8].copy_from_slice(&prev.y[d..d + 8]);
+            }
+        }
+        let dc = (8 * row + yy) * cw + 8 * col;
+        if which[2] {
+            p.cb[dc..dc + 8].copy_from_slice(&prev.cb[dc..dc + 8]);
+        }
+        if which[3] {
+            p.cr[dc..dc + 8].copy_from_slice(&prev.cr[dc..dc + 8]);
+        }
+    }
+    p.held += which.iter().filter(|&&h| h).count();
+}
+
+/// Missing records in `row` take the record above.
+fn above(m: &Mode, p: &mut Picture, row: usize) {
+    let (w, cw) = (p.width, p.width / 2);
+    for col in 0..m.cols {
+        if !p.missing[row * m.cols + col] {
+            continue;
+        }
+        for yy in 0..8 {
+            let d = (8 * row + yy) * w + 16 * col;
+            p.y.copy_within(d - 8 * w..d - 8 * w + 16, d);
+            let dc = (8 * row + yy) * cw + 8 * col;
+            p.cb.copy_within(dc - 8 * cw..dc - 8 * cw + 8, dc);
+            p.cr.copy_within(dc - 8 * cw..dc - 8 * cw + 8, dc);
+        }
+    }
+}
+
+/// One picture without history: `conceal` picks `Bin` over `Off`.
+pub fn decode_picture(m: &Mode, slots: &[u8], conceal: bool) -> Picture {
+    Codec::new(if conceal { Conceal::Bin } else { Conceal::Off }).picture(m, slots, &[])
 }
 
 /// The display stage for one row: range expansion, 4:2:2 upsample, 16:9 unsqueeze, BT.601 full range.
@@ -445,6 +748,66 @@ pub fn row_rgb(y: &[i16], cb: &[i16], cr: &[i16], coded: usize, rgb: &mut [u8], 
         for ch in 0..3 {
             rgb[3 * i + ch] = out[ch] as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::digital::modes::MODES;
+
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    #[test]
+    fn squares_spreads_bits() {
+        for m in 0..1u32 << 12 {
+            let want: u32 = (0..12).filter(|j| m >> j & 1 != 0).map(|j| 1 << (2 * j)).sum();
+            assert_eq!(squares(m), want);
+        }
+    }
+
+    #[test]
+    fn doubt_levels_line_up_with_the_bits() {
+        let mut seed = 99u64;
+        for _ in 0..1000 {
+            let n = 22;
+            let slots: Vec<u8> = (0..n).map(|_| (rng(&mut seed) & 15) as u8).collect();
+            let doubt: Vec<u8> = (0..n).map(|_| rng(&mut seed) as u8).collect();
+            let r = Bits::new(&slots, Some(&doubt));
+            for pos in 0..4 * n {
+                let (half, i, j) = (pos / (2 * n), pos % (2 * n) / 2, pos % 2);
+                let lvl = doubt[i] >> (2 * (2 * half + j)) & 3;
+                let got = (Bits::take(r.d, pos, 1) | Bits::take(r.dh, pos, 1) << 1) as u8;
+                assert_eq!(got, lvl, "bit {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_doubt_decodes_as_bin_and_damage_holds() {
+        let m = &MODES[0];
+        let rec = 2 * m.luma + 2 * m.chroma;
+        let mut seed = 5u64;
+        let slots: Vec<u8> = (0..rec * m.rows * m.cols).map(|_| (rng(&mut seed) & 15) as u8).collect();
+        let quiet = vec![0u8; slots.len()];
+        let bin = decode_picture(m, &slots, true);
+        let mut c = Codec::new(Conceal::Damage);
+        let p0 = c.picture(m, &slots, &quiet);
+        assert!(p0.y == bin.y && p0.cb == bin.cb && p0.held == 0);
+        // Every bit in doubt on a new picture: blocks come from the last one.
+        let other: Vec<u8> = slots.iter().map(|s| s ^ 5).collect();
+        let p1 = c.picture(m, &other, &vec![0xff; slots.len()]);
+        assert_eq!(p1.held, 4 * m.rows * m.cols);
+        assert!(p1.y == p0.y && p1.cr == p0.cr);
+        // Held too long: shown as decoded once, then held again.
+        let held: Vec<usize> = (0..HOLD_RUINED).map(|_| c.picture(m, &other, &vec![0xff; slots.len()]).held).collect();
+        assert_eq!(held[..HOLD_RUINED as usize - 1].iter().filter(|&&h| h == p1.held).count(), HOLD_RUINED as usize - 1);
+        assert_eq!(held[HOLD_RUINED as usize - 1], 0);
     }
 }
 

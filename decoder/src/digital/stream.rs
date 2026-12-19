@@ -2,7 +2,7 @@
 //! offset are found once (on ACQ_SYMBOLS symbols) and then tracked from the CP, so no stage searches the whole
 //! buffer.
 
-use super::codec::{self, Picture};
+use super::codec::{Codec, Conceal, Picture};
 use super::consts::*;
 use super::frame::{FrameSlots, decode_frame};
 use super::modes;
@@ -72,7 +72,7 @@ pub struct Decoder {
     run_start: Option<u64>,
     /// The last training run, waiting for the next one (its frame needs the X symbol just before it).
     pending: Option<(u64, u64)>,
-    pub conceal: bool,
+    pub codec: Codec,
     /// Time in resample, sync (acquire and track), spectra, runs, then decode_frame's four stages, then the codec.
     pub stages: [Duration; 9],
     pub locks: u32,
@@ -101,7 +101,7 @@ impl Decoder {
             nsym: 0,
             run_start: None,
             pending: None,
-            conceal: true,
+            codec: Codec::new(Conceal::from_env()),
             stages: [Duration::ZERO; 9],
             locks: 0,
         }
@@ -272,12 +272,12 @@ impl Decoder {
             return;
         }
         let r = |s: u64| (s - self.spec0) as usize;
-        let f = decode_frame(&self.spec, r(a), r(b), nxt.map(r), m);
+        let f = decode_frame(&self.spec, r(a), r(b), nxt.map(r), m, self.codec.conceal == Conceal::Damage);
         for k in 0..4 {
             self.stages[4 + k] += f.stages[k];
         }
         *tm = Instant::now();
-        let picture = codec::decode_picture(m, &f.slots, self.conceal);
+        let picture = self.codec.picture(m, &f.slots, &f.doubt);
         self.lap(8, tm);
         out.push(Frame { slots: f, picture, symbol: a });
     }

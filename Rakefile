@@ -101,6 +101,7 @@ task check: :build do
     rm_rf [ref_dir, out_dir], verbose: false
     mkdir_p [ref_dir, out_dir], verbose: false
     dumps = (0..15).flat_map { |i| %w[slots Y Cb Cr].map { |p| "f#{i}.#{p}" } }.join(",")
+    ENV["WVRX_CONCEAL"] = "bin" # digitalrx's concealment, for the picture comparison
     sh ref, prefix, ref_dir, "--window", (words - skip).to_s, "--dump", dumps, out: File::NULL, err: File::NULL
     sh "target/release/wvrx-replay", "#{prefix}.bin", skip.to_s, out_dir, out: File::NULL
     frames = Dir["#{ref_dir}/f*.slots.bin"].size
