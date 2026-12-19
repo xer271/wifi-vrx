@@ -12,12 +12,13 @@ rake server
 rake server FAKE=2
 ```
 
-The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers with made-up status and touches no adapter; use it for web UI work. `ARGS='-replay A.bin,B.bin'` with `FAKE=N` instead plays captures through the real decoder with wvrx-iq-replay, switching capture every 8 s (`-replay-args '--switch 8 --snr 12 --cfo 30000'` changes that and adds noise and a carrier offset), which exercises digital video detection and rate switching without an adapter. `ARGS` passes flags, for example `ARGS='-channels R1,R3,R6,R8 -bitrate 8M'`; `target/wvrx-server -h` lists them.
+The first uses the attached adapters. A second server on the same Mac needs its own ports for everything: `-addr`, `-rtsp`, `-rtmp`, `-webrtc` and `-webrtc-udp` (mediamtx's WebRTC media port, 8189). `FAKE=N` runs N test-pattern receivers with made-up status and touches no adapter; use it for web UI work. `ARGS='-replay A.bin,B.bin'` with `FAKE=N` instead plays captures through the real decoder with wvrx-iq-replay, switching capture every 8 s (`-replay-args '--switch 8 --snr 12 --cfo 30000'` changes that and adds noise and a carrier offset), which exercises digital video detection and rate switching without an adapter. `ARGS` passes flags, for example `ARGS='-channels R1,R3,R6,R8 -bitrate 8M'`; `target/wvrx-server -h` lists them.
 
 - Web page: http://localhost:8090 (FPV Trackside's own web server has 8080), one cell per receiver, edge to edge, with its live feed at the largest size its shape allows. A chip on the video shows the channel and lock state; hovering (or tapping) adds noise, gain, mode, a `video 10`/`video 20` button that switches that receiver's analog video rate, an `digital 40`/`digital 20` button that switches its digital video I/Q rate, and RTSP and RTMP copy buttons. The band and channel buttons sit in the room the video's shape leaves (a column beside it or a row below it), or overlay the bottom of the video on hover when there is no room.
 - RTSP: `rtsp://<mac>:8554/rx1`, `rx2`, ... for OBS (Media Source, untick "Local File"). TCP only.
 - RTMP: `rtmp://<mac>:1935/rx1`, ... for FPV Trackside, which reads no RTSP (its RTSP source is disabled in the code). Add a video source, choose "RTMP Server" and give this URL; a non-local host makes it pull rather than listen.
 - WebRTC player: `http://<mac>:8889/rx1/`, which the web page embeds.
+- Field stream for recording: each receiver serves wvrx-live's recording output ([analog.md](analog.md)) on a localhost TCP port, listed as `fields` in `GET /api/receivers` (`-fields-port N` gives receiver k port N+k-1; by default the OS picks). Every client gets every field from when it connects; one that falls 8 fields behind loses fields. The listener outlives pipeline restarts, which only pause it. Fakes send a grey picture with a moving bar and a band as long as the channel number, at 59.94 fields a second, locked unless on L band.
 
 ## FPV Trackside
 
@@ -40,7 +41,7 @@ The first uses the attached adapters. `FAKE=N` runs N test-pattern receivers wit
 
 ## Pipeline
 
-Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_videotoolbox with low-latency rate control, baseline, no B-frames, 1 s GOP, 6 Mb/s; 30 ms from wvrx-live's output to the browser, [2026-12-12-encoder-latency.md](../experiments/2026-12-12-encoder-latency.md)) publishing to `rtsp://127.0.0.1:8554/rxN`. On Linux `-encoder` defaults to `x264` instead (libx264 on the CPU: ultrafast, zerolatency, baseline, no B-frames, 1 s GOP, one frame of VBV at the bitrate); its latency and CPU cost on the Linux machine are not yet measured. A retune is `freq CH` on wvrx-iq's stdin, with no restart.
+Per receiver: `wvrx-iq --bus B --port P --freq CH | wvrx-live | ffmpeg` (h264_videotoolbox with low-latency rate control, baseline, no B-frames, 1 s GOP, 6 Mb/s; 30 ms from wvrx-live's output to the browser, [2026-12-12-encoder-latency.md](../experiments/2026-12-12-encoder-latency.md)) publishing to `rtsp://127.0.0.1:8554/rxN`, with wvrx-live's recording output on a pipe into the receiver's field stream. On Linux `-encoder` defaults to `x264` instead (libx264 on the CPU: ultrafast, zerolatency, baseline, no B-frames, 1 s GOP, one frame of VBV at the bitrate); its latency and CPU cost on the Linux machine are not yet measured. A retune is `freq CH` on wvrx-iq's stdin, with no restart.
 
 `-qos` (default `interactive`) sets the macOS QoS class of wvrx-iq and wvrx-live (`default`, `utility` and `background` also work): four analog streams keep up only on performance cores ([2026-12-12-qos-live.md](../experiments/2026-12-12-qos-live.md)). It does nothing on Linux.
 
@@ -75,7 +76,7 @@ The USB 3 request runs in a fresh exec'd wvrx-iq, because macOS aborts a forked 
 
 ## mediamtx
 
-The server writes mediamtx's config to a temp directory and runs it there: RTSP over TCP, RTMP and WebRTC, with API, HLS, SRT and MoQ off. MoQ is on by default in 1.22 and writes a key pair into its working directory.
+The server writes mediamtx's config to a temp directory and runs it there: RTSP over TCP, RTMP and WebRTC (its media on UDP `-webrtc-udp`), with API, HLS, SRT and MoQ off. MoQ is on by default in 1.22 and writes a key pair into its working directory.
 
 The mediamtx WebRTC player freezes on its last frame when a stream is republished, so the web page reloads a card's player when its pipeline restarts.
 

@@ -6,6 +6,10 @@
 //! wvrx-iq, and the digital video decoder takes over until its lock is lost. WVRX_VIDEO_RATE=20 runs the analog video after
 //! the discriminator at 20 MS/s instead of 10.
 //!
+//! WVRX_FIELD_FD=N also writes every analog field on that file descriptor, for recording: 720x480 NV12 with the host time
+//! where the field ended and its lock (see wvrx::fields). Banks lost before a bank (a gap in AVIQ seq) are filled with
+//! flat signal there, so the line clock runs on through them and the field count follows the signal's time.
+//!
 //!   wvrx-iq --freq 5800 | wvrx-live | ffplay -f rawvideo -pixel_format yuv420p -video_size 1280x720 -framerate 60 -
 
 use wvrx::analog::{
@@ -13,7 +17,8 @@ use wvrx::analog::{
     post::Post,
     video::{self, NTSC, Standard},
 };
-use wvrx::aviq::{Baseband, Header, read_frame};
+use wvrx::aviq::{Baseband, Header, host_now_us, read_frame};
+use wvrx::fields::{self, Clock};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,6 +85,10 @@ fn front_end(tx: SyncSender<Block>, free: Receiver<Block>, analog: Arc<AtomicBoo
             }
         };
         let t0 = Instant::now();
+        let mut h = h;
+        if h.host_us == 0 {
+            h.host_us = host_now_us();
+        }
         if generation != Some(h.generation) {
             generation = Some(h.generation);
             (hb, dm) = (Halfband::new(), Demod::new(rate));
@@ -130,6 +139,7 @@ fn main() {
     // When the analog and digital video pictures last became new and haven't gone out yet.
     let (mut ready_an, mut ready_digital): (Option<Instant>, Option<Instant>) = (None, None);
     let analog_on = Arc::new(AtomicBool::new(true));
+    let mut rec = FieldOut::from_env(rate.fs());
     // About 13 ms of blocks at 20 MS/s: room for jitter between the threads, not for latency.
     let (tx, rx) = sync_channel::<Block>(32);
     let (free_tx, free_rx) = channel();
@@ -149,6 +159,7 @@ fn main() {
             det_buf.clear();
         }
         drops += h.dropped() as u64;
+        let filled = rec.as_mut().map_or(false, |r| r.before_block(&h, b.f.len(), &mut an.dec, &mut fields));
         let dt = iq.len() as f64 / h.fs;
         t += dt;
         let digital_live = t - digital_last < DIGITAL_LOST;
@@ -178,12 +189,19 @@ fn main() {
         // Analog runs unless digital video is showing pictures.
         if !(want_digital && digital_live) {
             an.dec.push(&b.f, &mut fields);
+            if let Some(r) = rec.as_mut() {
+                r.clock.push(b.f.len(), h.host_us as f64);
+            }
             for fl in fields.drain(..) {
                 an.std = fl.std;
                 sec.fields += 1;
                 sec.clicks += fl.clicks;
                 sec.noise = fl.noise;
+                let (end, locked) = (fl.end, an.dec.locked() && 2 * fl.locked > fl.std.lines);
                 let frame = an.post.frame(fl);
+                if let Some(r) = rec.as_mut() {
+                    r.send(&frame, end, locked, filled);
+                }
                 analog_pic.analog(&frame.data, video::WIDTH, frame.height);
                 ready_an.get_or_insert_with(Instant::now);
             }
@@ -240,7 +258,7 @@ fn main() {
         }
         if Instant::now() >= next_status {
             let want = if want_digital { "digital" } else { "analog" };
-            status(&an, mode, want, score, digital_mode, &sec, drops, cpu);
+            status(&an, mode, want, score, digital_mode, &sec, drops, cpu, rec.as_mut().map(|r| r.second()));
             sec = Second::default();
             cpu = Duration::ZERO;
             next_status += Duration::from_secs(1);
@@ -276,10 +294,11 @@ fn stamp(d: &mut [u8]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn status(an: &Analog, mode: &str, want: &str, score: f32, digital_mode: &str, sec: &Second, drops: u64, cpu: Duration) {
+fn status(an: &Analog, mode: &str, want: &str, score: f32, digital_mode: &str, sec: &Second, drops: u64, cpu: Duration, rec: Option<(u32, u64, u64)>) {
     let s = &an.dec.stats;
+    let rec = rec.map_or(String::new(), |(n, dropped, filled)| format!(",\"rec_fields\":{n},\"rec_dropped\":{dropped},\"rec_filled\":{filled}"));
     eprintln!(
-        "{{\"mode\":\"{mode}\",\"want\":\"{want}\",\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"digital_score\":{score:.2},\"digital_mode\":\"{digital_mode}\",\"digital_frames\":{},\"drops\":{drops},\"cpu\":{:.3},\"wait_ms\":{:.1},\"video_rate\":{}}}",
+        "{{\"mode\":\"{mode}\",\"want\":\"{want}\",\"locked\":{},\"std\":\"{}\",\"fields\":{},\"clicks\":{},\"noise\":{:.1},\"acquisitions\":{},\"losses\":{},\"digital_score\":{score:.2},\"digital_mode\":\"{digital_mode}\",\"digital_frames\":{},\"drops\":{drops},\"cpu\":{:.3},\"wait_ms\":{:.1},\"video_rate\":{}{rec}}}",
         mode != "none",
         an.std.name,
         sec.fields,
@@ -292,4 +311,84 @@ fn status(an: &Analog, mode: &str, want: &str, score: f32, digital_mode: &str, s
         sec.wait.as_secs_f64() * 1e3 / sec.waited.max(1) as f64,
         an.rate.msps()
     );
+}
+
+/// The recording output: fields with host times, written on a thread of their own so a slow reader costs fields, never
+/// the live picture.
+struct FieldOut {
+    clock: Clock,
+    tx: SyncSender<Vec<u8>>,
+    free: Receiver<Vec<u8>>,
+    number: u32,
+    /// The last bank's seq and video samples, within one generation.
+    last: Option<(u32, u64, usize)>,
+    /// This second's fields written and dropped (the writer was behind); all filler samples since start.
+    sent: u32,
+    dropped: u64,
+    filled: u64,
+}
+
+impl FieldOut {
+    fn from_env(video_fs: f64) -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        let fd: i32 = std::env::var("WVRX_FIELD_FD").ok()?.parse().ok()?;
+        // SAFETY: the parent opened this descriptor for us and nothing else here uses it.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let (tx, rx) = sync_channel::<Vec<u8>>(8);
+        let (free_tx, free) = channel();
+        std::thread::spawn(move || {
+            for b in &rx {
+                if file.write_all(&b).is_err() {
+                    // The reader went away: keep draining so the decoder never waits.
+                    for _ in rx.iter() {}
+                    return;
+                }
+                let _ = free_tx.send(b);
+            }
+        });
+        Some(FieldOut { clock: Clock::new(video_fs), tx, free, number: 0, last: None, sent: 0, dropped: 0, filled: 0 })
+    }
+
+    /// Before a block's samples go to the decoder: banks missing before it (a gap in seq) become flat signal of
+    /// their length, so the line clock flywheels through them. Returns whether any was filled.
+    fn before_block(&mut self, h: &Header, n: usize, dec: &mut video::Decoder, fields: &mut Vec<video::Field>) -> bool {
+        let last = self.last.replace((h.generation, h.seq, n));
+        let Some((_, seq, per_bank)) = last.filter(|l| l.0 == h.generation) else {
+            self.clock.reset();
+            return false;
+        };
+        let missing = h.seq.saturating_sub(seq + 1);
+        if missing == 0 || n == 0 {
+            return false;
+        }
+        // A second at most: longer is an outage, which the timestamps already show.
+        let fill = (missing as usize * per_bank).min(self.clock_fs() as usize);
+        let bank_us = n as f64 / self.clock_fs() * 1e6;
+        dec.push(&vec![0.0; fill], fields);
+        self.clock.push(fill, h.host_us as f64 - bank_us);
+        self.filled += fill as u64;
+        true
+    }
+
+    fn clock_fs(&self) -> f64 {
+        self.clock.fs()
+    }
+
+    fn send(&mut self, frame: &wvrx::analog::post::Frame, end: f64, locked: bool, filled: bool) {
+        let Some(host) = self.clock.host(end) else { return };
+        let mut b = self.free.try_recv().unwrap_or_default();
+        let flags = if locked { fields::FLAG_LOCKED } else { 0 } | if filled { fields::FLAG_FILLED } else { 0 };
+        fields::encode(frame, flags, self.number, host.round() as u64, &mut b);
+        self.number = self.number.wrapping_add(1);
+        match self.tx.try_send(b) {
+            Ok(()) => self.sent += 1,
+            Err(_) => self.dropped += 1,
+        }
+    }
+
+    /// This second's (fields sent, dropped so far, filler samples so far).
+    fn second(&mut self) -> (u32, u64, u64) {
+        let n = std::mem::take(&mut self.sent);
+        (n, self.dropped, self.filled)
+    }
 }

@@ -49,6 +49,8 @@ type receiver struct {
 	// engine is what a fake pretends to decode; a real pipeline reports its own mode.
 	engine string
 	usb    *usbBudget
+	// fields serves the pipeline's field stream for recording; nil if its listener failed.
+	fields *fieldHub
 
 	mu sync.Mutex
 	// rate is what wvrx-iq was last told: "analog" (20 MS/s) or "digital" (digitalMSPS).
@@ -83,12 +85,14 @@ type receiverJSON struct {
 	Mode    string         `json:"mode"`
 	Rate    int            `json:"msps,omitempty"`
 	Analog  int            `json:"analog_msps"`
-	Digital      int            `json:"digital_msps"`
+	Digital int            `json:"digital_msps"`
 	Note    string         `json:"note,omitempty"`
 	Error   string         `json:"error,omitempty"`
 	Since   time.Time      `json:"since"`
 	IQ      map[string]any `json:"iq,omitempty"`
 	Live    map[string]any `json:"live,omitempty"`
+	// Fields is the localhost TCP address of the field stream for recording (see fields.go).
+	Fields string `json:"fields,omitempty"`
 }
 
 func newReceiver(id string, bus int, port string, fake bool, channel string) *receiver {
@@ -116,7 +120,7 @@ func (r *receiver) snapshot() receiverJSON {
 	case "digital":
 		rate = r.digitalMSPS
 	}
-	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Analog: r.analogMSPS, Digital: r.digitalMSPS, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live}
+	return receiverJSON{ID: r.ID, Bus: r.Bus, Port: r.Port, Fake: r.Fake, Channel: r.channel, MHz: mhz, State: r.state, Mode: mode, Rate: rate, Analog: r.analogMSPS, Digital: r.digitalMSPS, Note: r.note, Error: r.err, Since: r.since, IQ: r.iq, Live: r.live, Fields: r.fields.Addr()}
 }
 
 func (r *receiver) setState(s, err string) {
@@ -361,6 +365,18 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 	for _, c := range []*exec.Cmd{iq, live} {
 		c.Env = append(os.Environ(), "WVRX_QOS="+cfg.QoS, "WVRX_DIGITAL_RATE="+digital, "WVRX_VIDEO_RATE="+strconv.Itoa(analog))
 	}
+	var fieldsR *os.File
+	if r.fields != nil {
+		fr, fieldsW, err := os.Pipe()
+		if err != nil {
+			return err
+		}
+		fieldsR = fr
+		defer fieldsR.Close()
+		live.ExtraFiles = []*os.File{fieldsW}
+		live.Env = append(live.Env, "WVRX_FIELD_FD=3")
+		defer fieldsW.Close()
+	}
 	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", fmt.Sprintf("%dx%d", videoWidth, videoHeight), "-framerate", strconv.Itoa(videoRate), "-i", "pipe:0")
 
 	iqOut, liveIn, err := os.Pipe()
@@ -387,8 +403,11 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 		}
 	}
 	// The children hold their own ends now.
-	for _, f := range []*os.File{iqOut, liveIn, liveOut, encIn} {
+	for _, f := range append([]*os.File{iqOut, liveIn, liveOut, encIn}, live.ExtraFiles...) {
 		f.Close()
+	}
+	if fieldsR != nil {
+		go func() { logFieldEnd(r.ID, r.fields.readFields(fieldsR)) }()
 	}
 	go r.statusLines(iqErr, "wvrx-iq")
 	go r.statusLines(liveErr, "wvrx-live")
@@ -446,6 +465,9 @@ func (r *receiver) runFake(ctx context.Context, cfg config) error {
 		return err
 	}
 	r.setState("running", "")
+	if r.fields != nil {
+		go r.fields.fakeFields(ctx, ch)
+	}
 	done := make(chan error, 1)
 	go func() { done <- enc.Wait() }()
 	tick := time.NewTicker(time.Second)

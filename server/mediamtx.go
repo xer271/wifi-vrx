@@ -12,7 +12,7 @@ import (
 
 // mediamtx takes each receiver's H.264 over RTSP and serves it again: RTSP for OBS and other players, RTMP for FPV
 // Trackside (which reads no RTSP), WebRTC for the web page.
-func startMediaMTX(ctx context.Context, bin string, rtspPort, rtmpPort, webrtcPort int) (*exec.Cmd, error) {
+func startMediaMTX(ctx context.Context, bin string, rtspPort, rtmpPort, webrtcPort, webrtcUDPPort int) (*exec.Cmd, error) {
 	dir, err := os.MkdirTemp("", "wvrx-mediamtx")
 	if err != nil {
 		return nil, err
@@ -30,9 +30,10 @@ rtmp: yes
 rtmpAddress: :%d
 webrtc: yes
 webrtcAddress: :%d
+webrtcLocalUDPAddress: :%d
 paths:
   all_others:
-`, rtspPort, rtmpPort, webrtcPort)
+`, rtspPort, rtmpPort, webrtcPort, webrtcUDPPort)
 	if err := os.WriteFile(conf, []byte(yml), 0o644); err != nil {
 		return nil, err
 	}

@@ -80,12 +80,15 @@ pub struct Field {
     pub noise: f32,
     /// Lines whose colour was held from the line before because of an FM click.
     pub clicks: usize,
+    /// Where the field ended: the hsync edge of the next field's first line, as an index into the samples pushed
+    /// since the decoder was made.
+    pub end: f64,
 }
 
 impl Field {
     pub fn new(std: &'static Standard, parity: u8) -> Self {
         let n = WIDTH * std.lines;
-        Field { std, parity, y: vec![16; n], cb: vec![128; n / 2], cr: vec![128; n / 2], locked: 0, noise: 0.0, clicks: 0 }
+        Field { std, parity, y: vec![16; n], cb: vec![128; n / 2], cr: vec![128; n / 2], locked: 0, noise: 0.0, clicks: 0, end: 0.0 }
     }
 }
 
@@ -415,6 +418,7 @@ impl Decoder {
                     next.cb.clone_from(&f.cb);
                     next.cr.clone_from(&f.cr);
                     self.stats.fields += 1;
+                    f.end = l.edge;
                     out.push(f);
                 }
                 l.line = Some(0);

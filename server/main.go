@@ -29,6 +29,7 @@ func main() {
 	rtspPort := flag.Int("rtsp", 8554, "RTSP port")
 	rtmpPort := flag.Int("rtmp", 1935, "RTMP port (for FPV Trackside)")
 	webrtcPort := flag.Int("webrtc", 8889, "WebRTC (web player) port")
+	webrtcUDP := flag.Int("webrtc-udp", 8189, "WebRTC media UDP port (another server on this Mac needs its own)")
 	bitrate := flag.String("bitrate", "6M", "H.264 bitrate per receiver")
 	encoder := flag.String("encoder", defaultEncoder(), "H.264 encoder: videotoolbox (macOS) or x264 (CPU)")
 	qos := flag.String("qos", "interactive", "macOS QoS class for wvrx-iq and wvrx-live: interactive (performance cores), default, utility or background")
@@ -41,6 +42,7 @@ func main() {
 	replay := flag.String("replay", "", "with -fake: comma-separated captures that wvrx-iq-replay plays into the real decoder instead of a test pattern")
 	replayArgs := flag.String("replay-args", "--switch 8", "more wvrx-iq-replay flags, e.g. --switch 8 --snr 12 --cfo 30000")
 	replayBin := flag.String("replay-bin", "target/release/wvrx-iq-replay", "wvrx-iq-replay binary")
+	fieldsPort := flag.Int("fields-port", 0, "first localhost TCP port for the receivers' field streams for recording, one each from it in order; 0 picks free ports")
 	ts := flag.String("trackside", "", "FPV Trackside to follow, e.g. http://localhost:8080: receivers tune to the selected race's channels")
 	flag.Parse()
 	if _, ok := encoders[*encoder]; !ok {
@@ -62,7 +64,7 @@ func main() {
 		}
 	}
 
-	m, err := startMediaMTX(ctx, *mtx, *rtspPort, *rtmpPort, *webrtcPort)
+	m, err := startMediaMTX(ctx, *mtx, *rtspPort, *rtmpPort, *webrtcPort, *webrtcUDP)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -73,7 +75,7 @@ func main() {
 		log.Fatalf("-digital-rate %d: want 20 or 40", *digitalRate)
 	}
 	usb := newUSBBudget(*digitalPerBus)
-	s := &server{cfg: cfg, usb: usb, defaults: defaults, rtspPort: *rtspPort, rtmpPort: *rtmpPort, webrtcPort: *webrtcPort, byAddr: map[string]*receiver{}}
+	s := &server{cfg: cfg, usb: usb, defaults: defaults, rtspPort: *rtspPort, rtmpPort: *rtmpPort, webrtcPort: *webrtcPort, fieldsPort: *fieldsPort, byAddr: map[string]*receiver{}}
 	var wg sync.WaitGroup
 	if *ts != "" {
 		s.trackside = newTrackside(*ts)
@@ -108,6 +110,7 @@ type server struct {
 	usb                            *usbBudget
 	defaults                       []string
 	rtspPort, rtmpPort, webrtcPort int
+	fieldsPort                     int
 	trackside                      *trackside
 
 	mu        sync.Mutex
@@ -123,6 +126,15 @@ func (s *server) add(ctx context.Context, wg *sync.WaitGroup, bus int, port stri
 	r := newReceiver(fmt.Sprintf("rx%d", n+1), bus, port, fake, ch)
 	r.usb = s.usb
 	r.digitalMSPS = s.cfg.DigitalRate
+	fport := 0
+	if s.fieldsPort > 0 {
+		fport = s.fieldsPort + n
+	}
+	if h, err := newFieldHub(ctx, fmt.Sprintf("127.0.0.1:%d", fport)); err != nil {
+		log.Printf("%s: no field stream: %v", r.ID, err)
+	} else {
+		r.fields = h
+	}
 	s.receivers = append(s.receivers, r)
 	s.mu.Unlock()
 	wg.Go(func() { r.run(ctx, s.cfg) })

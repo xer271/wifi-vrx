@@ -30,10 +30,14 @@ flowchart LR
 - Colour (NTSC only): composite line comb (half the difference from the previous line, aligned on the hsync edge), demodulated against an absolute-time subcarrier and the smoothed burst. ±0.5 MHz for the picture, ±1.3 MHz re-modulated and subtracted for luma. Luma is then low-passed at 3 MHz with a notch at fsc. Burst gain control and a colour killer. Lines with an FM click keep the previous line's colour.
 - Frames: TNR against the same-parity field, with a threshold of 3 x the sync-tip noise (off below 2 levels, and on fields with hsyncs on fewer than half their lines), then a median deinterlace.
 
+## Recording output
+
+`WVRX_FIELD_FD=N` makes wvrx-live also write every analog field on that descriptor, for the lap timer's recordings: a 32-byte header (`WVRF`, version, flags with bit 0 for lock and bit 1 for a field over lost banks, width, height, field number, host µs, payload size) and the field's deinterlaced picture as 720x480 NV12, so one frame per field at NTSC's 59.94. Its time is where the field ends (the hsync of the next field's first line), on `CLOCK_UPTIME_RAW` through the least offset between bank stamps and sample time over the last second, which rides over late USB delivery ([2026-12-19-field-timestamps.md](../experiments/2026-12-19-field-timestamps.md)). Banks lost within a generation (a gap in seq) are filled with flat signal of their length, so the field count follows the signal's time. A writer thread with an 8-frame queue sends them, so a slow reader loses fields and never the live picture. The live output is unchanged.
+
 ## Control and status
 
 - wvrx-iq stdin, one per line: `freq CHANNEL|MHZ` (the carrier, a channel such as R4 or a frequency), `gain DB`, `auto`, `agc`, `rate 20|40`. stderr, each second: state, banks, drops, restarts, centre_hz, fs, gain, level.
-- wvrx-live stderr, each second: locked, std, fields, clicks, noise, acquisitions, losses, drops, cpu, video_rate (10 or 20 MS/s).
+- wvrx-live stderr, each second: locked, std, fields, clicks, noise, acquisitions, losses, drops, cpu, video_rate (10 or 20 MS/s), and with the recording output rec_fields (sent this second), rec_dropped (queue full, since start) and rec_filled (filler samples, since start).
 
 ## Costs
 
