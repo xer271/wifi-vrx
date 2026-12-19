@@ -38,6 +38,7 @@ flowchart LR
 ## Costs
 
 wvrx-live runs the front end (read, DC, NCO, discriminator) and the rest on two threads, so one stream keeps up on efficiency cores ([2026-12-12-live-two-threads.md](../experiments/2026-12-12-live-two-threads.md)). At 20 MS/s: wvrx-live about 30 % of an M4 core (25 % less since the video runs at 10 MS/s), wvrx-iq about 26 % (mostly system time on the pipe). USB 160 MB/s per adapter, so four per USB 3 Gen 2 hub. At 40 MS/s: wvrx-live about 40 %, wvrx-iq about 40 %, USB 320 MB/s, and on a shared hub only while every other adapter on it is idle ([2026-12-12-usb-40msps-hub.md](../experiments/2026-12-12-usb-40msps-hub.md)).
+- Measured from replays on 2026-12-19: wvrx-live 28.5 % of a core (30 to 31 % with four running), ffmpeg with VideoToolbox about 3 % plus 1.6 % in the encoder service, the pipe into wvrx-live 3.5 % system time across both ends. Two streams at `WVRX_QOS=background` keep up on efficiency cores at 82 % of a core each. Options for cutting power are ranked in [2026-12-19-efficiency.md](../experiments/2026-12-19-efficiency.md).
 
 ## Open
 
