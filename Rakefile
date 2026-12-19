@@ -17,19 +17,38 @@ end
 desc "Build the Rust decoder (release)"
 task build: RUST_STAMP
 
+desc "Remove every build output (target/: the Rust build, wvrx-iq's CMake build, wvrx-server, digitalrx_host)"
+task :clean do
+  rm_rf "target"
+end
+
 desc "Run the Rust and Go tests"
 task :test do
   sh "cargo", "test", "--release"
   sh "go", "test", "-C", "server", "./..."
 end
 
-IQ = "target/iqsrc/wvrx-iq"
-IQ_NINJA = "target/iqsrc/build.ninja"
+IQ_BUILD = "target/iqsrc"
+IQ = "#{IQ_BUILD}/wvrx-iq"
+IQ_NINJA = "#{IQ_BUILD}/build.ninja"
+
+# CMake's cache holds the absolute source path, so a moved or renamed checkout can't reuse it; start that build over.
+def drop_moved_iq_build
+  cache = "#{IQ_BUILD}/CMakeCache.txt"
+  return false unless File.exist?(cache)
+  home = File.read(cache)[/^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$/, 1]
+  return false if home == File.expand_path("iqsrc", __dir__)
+  rm_rf IQ_BUILD
+  true
+end
+
 file IQ_NINJA => FileList["iqsrc/CMakeLists.txt", "patches/wifi-sdr-macos.patch"] do
-  sh "cmake", "-S", "iqsrc", "-B", "target/iqsrc", "-G", "Ninja"
+  drop_moved_iq_build
+  sh "cmake", "-S", "iqsrc", "-B", IQ_BUILD, "-G", "Ninja"
 end
 file IQ => [IQ_NINJA, *FileList["iqsrc/*.cpp", "iqsrc/*.h"]] do
-  sh "ninja", "-C", "target/iqsrc", "wvrx-iq"
+  sh "cmake", "-S", "iqsrc", "-B", IQ_BUILD, "-G", "Ninja" if drop_moved_iq_build
+  sh "ninja", "-C", IQ_BUILD, "wvrx-iq"
 end
 
 desc "Build wvrx-iq, the adapter's IQ source (wifi-sdr, GPL-2.0), into target/iqsrc"
