@@ -10,7 +10,26 @@ use super::frame::*;
 use super::modes::Mode;
 use num_complex::Complex32 as C32;
 use std::f32::consts::FRAC_PI_2;
+use std::io::Write;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+/// WVRX_DUMP_EQ=FILE: per frame its mean equalised training (tag 0, all bins), then each equalised data symbol on the
+/// bins b = 4 mod 8 (tag 1, b = -444, -436, .. 444), each record a u32 tag, u32 symbol and f32 pairs; for recovering
+/// the pilots from captures (docs/experiments/2026-12-19-pilot-recovery.md).
+static DUMP: LazyLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = LazyLock::new(|| {
+    let path = std::env::var_os("WVRX_DUMP_EQ")?;
+    Some(Mutex::new(std::io::BufWriter::new(std::fs::File::create(path).expect("WVRX_DUMP_EQ"))))
+});
+
+fn dump(tag: u32, j: usize, bins: impl Iterator<Item = C32>) {
+    if let Some(d) = DUMP.as_ref() {
+        let mut d = d.lock().unwrap();
+        let mut buf: Vec<u8> = [tag, j as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        bins.for_each(|z| buf.extend(z.re.to_le_bytes().into_iter().chain(z.im.to_le_bytes())));
+        d.write_all(&buf).and_then(|_| d.flush()).expect("WVRX_DUMP_EQ");
+    }
+}
 
 /// Data symbols that decide the scattered-pilot offset, the 0/180 choice and the first trim.
 pub const LAG: usize = 32;
@@ -99,6 +118,9 @@ impl FrameStream {
             }
         }
         t2.iter_mut().for_each(|v| *v /= train.len() as f32);
+        if DUMP.is_some() {
+            dump(0, 0, (0..N).map(|k| tr.iter().map(|x| x[k]).sum::<C32>() / tr.len() as f32));
+        }
         let pic = codec.start(mode);
         let mut f = FrameStream {
             mode,
@@ -157,6 +179,9 @@ impl FrameStream {
         let t0 = Instant::now();
         let mut e = [ZERO; N];
         equalize(spec, &self.h, &self.hinv, &mut e);
+        if DUMP.is_some() {
+            dump(1, self.received, (-444..=444).step_by(8).map(|b| e[ix(b)]));
+        }
         self.received += 1;
         self.slots.stages[1] += t0.elapsed();
         if self.o0.is_none() {
