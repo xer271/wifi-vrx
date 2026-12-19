@@ -54,6 +54,12 @@ end
 desc "Build wvrx-iq, the adapter's IQ source (wifi-sdr, GPL-2.0), into target/iqsrc"
 task iq: IQ
 
+desc "Test wvrx-iq's loss budget: how much a stream may drop before it restarts"
+task "iq:test" => IQ_NINJA do
+  sh "ninja", "-C", IQ_BUILD, "loss-budget-test"
+  sh "#{IQ_BUILD}/loss-budget-test"
+end
+
 SERVER = "target/wvrx-server"
 file SERVER => FileList["server/go.mod", "server/go.sum", "server/*.go", "server/web/*"] do
   sh "go", "build", "-C", "server", "-o", File.expand_path(SERVER, __dir__), "."

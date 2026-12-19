@@ -2,7 +2,7 @@
 // wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
 //
 //   wvrx-iq --freq R4|5800 [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S] [--max-backlog MS]
-//           [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] [--digital-start-gain DB] [--fast-attack]
+//           [--max-stall MS] [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] [--digital-start-gain DB] [--fast-attack]
 //   wvrx-iq --list
 //
 // stdout: frames of a 48-byte header (AVIQ, u16 version 2, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
@@ -16,6 +16,9 @@
 // Host gain control measures the level every 4,000,000 words (100 ms at 40 MS/s, 200 ms at analog's 20) and steps
 // +2, -2 or -6 dB. --fast-attack also checks every 25 ms, in either mode, and steps straight down to the middle of the
 // level range when it is too high. --digital-start-gain sets the gain on switching to digital video. Both are off by default.
+//
+// A USB stall of up to --max-stall (default 200 ms) drops the banks it costs and the stream goes on; a longer one
+// restarts it. Each stall of 10 ms or more is logged as {"ev":"stall",...}, and the status line counts them.
 //
 // The sink runs on libusb's event thread and only copies; unpacking and writing happen on the main thread.
 #include <algorithm>
@@ -92,6 +95,9 @@ uint64_t host_now_us() {
 
 // Banks lost before the ones still to come: shipped late upstream, or no room in the ring.
 std::atomic<uint64_t> lost_banks{0};
+// Stalls ridden over, their total length, and the newest one's, written by the sink and logged by the main loop.
+constexpr double kStallLogUS = 10000;
+std::atomic<uint64_t> stalls{0}, stall_us_total{0}, last_stall_banks{0}, last_stall_us{0};
 
 std::vector<Slot> ring(kRing);
 std::atomic<uint64_t> head{0}, tail{0}, drops{0};
@@ -343,6 +349,7 @@ int main(int argc, char **argv) {
   std::signal(SIGTERM, [](int) { stop_req = 1; });
   set_qos();
   RxSettings set;
+  set.max_stall_us = 200000;
   bool usb3_only = false;
   if (argc == 4 && std::string(argv[1]) == "--usb3-request") {
     std::string w;
@@ -377,6 +384,7 @@ int main(int argc, char **argv) {
     else if (k == "--port") port = v, i++;
     else if (k == "--seconds") seconds = std::strtod(v, nullptr), i++;
     else if (k == "--max-backlog") max_backlog = std::strtod(v, nullptr) / 1e3, i++;
+    else if (k == "--max-stall") set.max_stall_us = static_cast<int>(std::strtod(v, nullptr) * 1e3), i++;
     else if (k == "--usb3") usb3_only = true;
     else if (k == "--list") {
       for (const auto &a : adapters())
@@ -385,7 +393,7 @@ int main(int argc, char **argv) {
     }
     else {
       std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] "
-                           "[--digital-start-gain DB] [--fast-attack] [--seconds S] [--max-backlog MS] | --usb3 [--bus N --port P] | --list\n");
+                           "[--digital-start-gain DB] [--fast-attack] [--seconds S] [--max-backlog MS] [--max-stall MS] | --usb3 [--bus N --port P] | --list\n");
       return 2;
     }
   }
@@ -425,6 +433,13 @@ int main(int argc, char **argv) {
       drops += m.skipped;
       lost_banks += m.skipped;
       drop_pending = true;
+      const double us = m.fs > 0 ? m.skipped * (n / 8.0) / m.fs * 1e6 : 0;
+      if (us >= kStallLogUS) {
+        last_stall_banks = m.skipped;
+        last_stall_us = static_cast<uint64_t>(us);
+        stall_us_total += static_cast<uint64_t>(us);
+        stalls++;
+      }
     }
     const uint64_t h = head.load(std::memory_order_relaxed);
     if (h - tail.load(std::memory_order_acquire) >= kRing) {
@@ -452,7 +467,7 @@ int main(int argc, char **argv) {
   // The most signal waiting in the ring over the last second: latency added when wvrx-live falls behind.
   double backlog_max = 0;
   bool skip_pending = false;
-  uint64_t restarts_seen = 0;
+  uint64_t restarts_seen = 0, stalls_seen = 0;
   auto next_fault_check = std::chrono::steady_clock::now();
   size_t power_n = 0;
   double fast_power = 0;
@@ -472,15 +487,24 @@ int main(int argc, char **argv) {
                      static_cast<long long>(ms), static_cast<unsigned long long>(st.restarts), st.last_fault.c_str());
         restarts_seen = st.restarts;
       }
+      if (const uint64_t n = stalls.load(); n != stalls_seen) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr, "{\"ev\":\"stall\",\"t_ms\":%lld,\"stalls\":%llu,\"ms\":%.1f,\"banks\":%llu}\n",
+                     static_cast<long long>(ms), static_cast<unsigned long long>(n), last_stall_us.load() / 1e3,
+                     static_cast<unsigned long long>(last_stall_banks.load()));
+        stalls_seen = n;
+      }
       next_fault_check = now + std::chrono::milliseconds(20);
     }
     if (now >= next_status) {
       const RxStatus st = rx.status();
       std::fprintf(stderr,
-                   "{\"ev\":\"status\",\"state\":\"%s\",\"banks\":%llu,\"drops\":%llu,\"restarts\":%llu,\"centre_hz\":%.0f,"
-                   "\"fs\":%.0f,\"gain\":%.1f,\"level\":%.0f,\"backlog_ms\":%.1f,\"error\":\"%s\"}\n",
+                   "{\"ev\":\"status\",\"state\":\"%s\",\"banks\":%llu,\"drops\":%llu,\"restarts\":%llu,\"stalls\":%llu,"
+                   "\"stall_ms\":%.0f,\"centre_hz\":%.0f,\"fs\":%.0f,\"gain\":%.1f,\"level\":%.0f,\"backlog_ms\":%.1f,\"error\":\"%s\"}\n",
                    rx_state_name(st.state), static_cast<unsigned long long>(st.banks),
                    static_cast<unsigned long long>(drops.load()), static_cast<unsigned long long>(st.restarts),
+                   static_cast<unsigned long long>(stalls.load()), stall_us_total.load() / 1e3,
                    st.centre_hz, st.fs, rx.settings().gain_db, level, backlog_max * 1e3, st.error.c_str());
       backlog_max = 0;
       next_status += std::chrono::seconds(1);

@@ -31,3 +31,6 @@ find_package(Threads REQUIRED)
 add_executable(wvrx-iq wvrx_iq.cpp)
 target_link_libraries(wvrx-iq PRIVATE wsdrcore Threads::Threads)
 target_compile_options(wvrx-iq PRIVATE -Wall -Wextra)
+
+add_executable(loss-budget-test loss_budget_test.cpp)
+target_link_libraries(loss-budget-test PRIVATE wsdrcore)

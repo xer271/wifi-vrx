@@ -361,8 +361,9 @@ impl FieldOut {
         if missing == 0 || n == 0 {
             return false;
         }
-        // A second at most: longer is an outage, which the timestamps already show.
-        let fill = (missing as usize * per_bank).min(self.clock_fs() as usize);
+        // wvrx-iq restarts after a 200 ms stall, so a longer gap is an outage, which the timestamps already show;
+        // capping the fill keeps one gap from costing the decoder a second's work at once.
+        let fill = (missing as usize * per_bank).min((self.clock_fs() * 0.25) as usize);
         let bank_us = n as f64 / self.clock_fs() * 1e6;
         dec.push(&vec![0.0; fill], fields);
         self.clock.push(fill, h.host_us as f64 - bank_us);
