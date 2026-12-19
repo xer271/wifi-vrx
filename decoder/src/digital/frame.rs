@@ -8,16 +8,16 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// 1/sqrt(5): 16-QAM levels at unit mean power.
-const A: f32 = 0.447_213_6;
+pub(super) const A: f32 = 0.447_213_6;
 const EXPJ_N: usize = 4096;
-const MAX_PTS: usize = 848;
+pub(super) const MAX_PTS: usize = 848;
 
-struct Tables {
+pub(super) struct Tables {
     expj: Vec<C32>,
     interp_p: [u8; N],
     interp_f: [f32; N],
     /// The scrambler's four bits for slot i of a symbol, as slot_bits lays them out.
-    scr: Vec<u8>,
+    pub(super) scr: Vec<u8>,
     cont: [bool; N],
     /// The record bins for each scattered-pilot offset o (index o / 8; o is 4 mod 8).
     record_bins: [Vec<i16>; 4],
@@ -34,7 +34,7 @@ fn spec_lfsr(first32: &str, n: usize, invert: bool) -> Vec<u8> {
     s
 }
 
-fn tables() -> &'static Tables {
+pub(super) fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| {
         let expj = (0..=EXPJ_N)
@@ -92,16 +92,16 @@ fn expj(a: f32) -> C32 {
     t.expj[i] + (t.expj[i + 1] - t.expj[i]) * f
 }
 
-fn pymod(a: i32, m: i32) -> i32 {
+pub(super) fn pymod(a: i32, m: i32) -> i32 {
     a.rem_euclid(m)
 }
 fn floordiv2(a: i32) -> i32 {
     a.div_euclid(2)
 }
-fn is_cont(b: i32) -> bool {
+pub(super) fn is_cont(b: i32) -> bool {
     tables().cont[ix(b)]
 }
-fn record_excluded(b: i32) -> bool {
+pub(super) fn record_excluded(b: i32) -> bool {
     (-11..=3).contains(&b)
 }
 
@@ -141,8 +141,8 @@ fn arg(z: C32) -> f32 {
     z.im.atan2(z.re)
 }
 
-type Spec = [C32; N];
-const ZERO: C32 = C32 { re: 0.0, im: 0.0 };
+pub(super) type Spec = [C32; N];
+pub(super) const ZERO: C32 = C32 { re: 0.0, im: 0.0 };
 const ONE: C32 = C32 { re: 1.0, im: 0.0 };
 
 /// H from a training average Z, T being real BPSK: each bin's sign chosen to keep the phase continuous, walking out
@@ -175,7 +175,7 @@ fn sign_walk(z: &Spec, h: &mut Spec) {
     }
 }
 
-fn channel_from_training(t: &[Spec], h: &mut Spec) {
+pub(super) fn channel_from_training(t: &[Spec], h: &mut Spec) {
     let mut z = [ZERO; N];
     let r = &t[0];
     for ts in t {
@@ -203,7 +203,7 @@ fn channel_from_training(t: &[Spec], h: &mut Spec) {
 }
 
 /// 1/H per bin, computed once per frame so equalize multiplies instead of divides.
-fn inverse(h: &Spec) -> Box<Spec> {
+pub(super) fn inverse(h: &Spec) -> Box<Spec> {
     Box::new(std::array::from_fn(|i| {
         let d = h[i] + 1e-9;
         d.conj() / d.norm_sqr()
@@ -211,7 +211,7 @@ fn inverse(h: &Spec) -> Box<Spec> {
 }
 
 /// Divide by H (hinv = 1/H), then by a per-symbol gain from the 24 continual pilots, interpolated across bins.
-fn equalize(st: &Spec, h: &Spec, hinv: &Spec, out: &mut Spec) {
+pub(super) fn equalize(st: &Spec, h: &Spec, hinv: &Spec, out: &mut Spec) {
     let (mut mag, mut ph, mut res) = ([0f32; 24], [0f32; 24], [0f32; 24]);
     for p in 0..24 {
         let r = st[ix(CONT[p])] / (h[ix(CONT[p])] * CONT_VALUE[p]);
@@ -243,7 +243,7 @@ fn equalize(st: &Spec, h: &Spec, hinv: &Spec, out: &mut Spec) {
 }
 
 /// By boost, the scattered-pilot offset of data symbol 0 (data symbol j has o0 - 8j).
-fn scattered_offset_d0(e: &[Spec]) -> i32 {
+pub(super) fn scattered_offset_d0(e: &[Spec]) -> i32 {
     let mut score = [0f64; 4];
     for (j, ej) in e.iter().enumerate() {
         let (mut cm, mut cn) = ([0f64; 4], [0u32; 4]);
@@ -272,11 +272,11 @@ fn scattered_offset_d0(e: &[Spec]) -> i32 {
 }
 
 /// Record bins without the scattered pilots of offset o, descending.
-fn record_bins(o: i32) -> &'static [i16] {
+pub(super) fn record_bins(o: i32) -> &'static [i16] {
     &tables().record_bins[(o / 8) as usize]
 }
 
-fn median(v: &mut [f32]) -> f32 {
+pub(super) fn median(v: &mut [f32]) -> f32 {
     let n = v.len();
     let (lo, mid, _) = v.select_nth_unstable_by(n / 2, f32::total_cmp);
     if n % 2 == 1 { *mid } else { 0.5 * (lo.iter().copied().fold(f32::MIN, f32::max) + *mid) }
@@ -328,23 +328,23 @@ fn per_bin_trim(e: &[Spec], offsets: &[i32], teq: &[Spec], trim: &mut Spec) {
     }
 }
 
-fn jpow(q: i32) -> C32 {
+pub(super) fn jpow(q: i32) -> C32 {
     [ONE, C32::new(0.0, 1.0), -ONE, C32::new(0.0, -1.0)][(q & 3) as usize]
 }
 
 /// Hard bits of a symbol's points, descrambled, as b0 | b1 << 1 | b2 << 2 | b3 << 3.
-fn slot_bits(z: C32, scr: u8) -> u8 {
+pub(super) fn slot_bits(z: C32, scr: u8) -> u8 {
     ((z.re > 0.0) as u8 | ((z.im > 0.0) as u8) << 1 | ((z.re.abs() > 1.5 * A) as u8) << 2 | ((z.im.abs() > 1.5 * A) as u8) << 3)
         ^ scr
 }
 
 /// A special symbol (a copy of T) has nearly all points with large |I| and small |Q|.
-fn is_special(pts: &[C32]) -> bool {
+pub(super) fn is_special(pts: &[C32]) -> bool {
     let c = pts.iter().filter(|p| p.re.abs() > 1.5 * A && p.im.abs() < 1.5 * A).count();
     c as f32 / pts.len() as f32 > 0.55
 }
 
-fn points(z: &Spec, o: i32, rot: C32, pts: &mut Vec<C32>) -> &'static [i16] {
+pub(super) fn points(z: &Spec, o: i32, rot: C32, pts: &mut Vec<C32>) -> &'static [i16] {
     let bins = record_bins(o);
     pts.clear();
     pts.extend(bins.iter().map(|&b| z[ix(b as i32)] * rot));
@@ -356,7 +356,7 @@ const DOUBT_LLR: f32 = 3.0;
 
 /// Per bin, its noise variance after equalising and trim relative to a typical bin: |trim|^2 / |h|^2 over the median
 /// of the active bins, so cells in a channel notch are doubted even on a clean symbol.
-fn noise_factors(h: &Spec, trim: &Spec) -> [f32; N] {
+pub(super) fn noise_factors(h: &Spec, trim: &Spec) -> [f32; N] {
     let mut nf = [0f32; N];
     let mut act = Vec::with_capacity(N);
     for k in 0..N {
@@ -396,7 +396,7 @@ fn nearest_error_table() -> &'static [(f32, f32)] {
 }
 
 /// True per-axis noise variance from the measured nearest-level error.
-fn true_variance(measured: f32) -> f32 {
+pub(super) fn true_variance(measured: f32) -> f32 {
     let t = nearest_error_table();
     match t.iter().position(|&(_, m)| m >= measured) {
         Some(0) => measured,
@@ -410,7 +410,7 @@ fn true_variance(measured: f32) -> f32 {
 
 /// How much each bit of each point is in doubt, two bits per bit (b0 in bits 0-1): per axis, the sign bit (b0, b1) and the level bit (b2, b3), by the max-log
 /// LLR against the symbol's noise scaled by each bin's factor.
-fn doubts(pts: &[C32], bins: &[i16], nf: &[f32; N], out: &mut Vec<u8>) {
+pub(super) fn doubts(pts: &[C32], bins: &[i16], nf: &[f32; N], out: &mut Vec<u8>) {
     // Every third point is plenty for the noise, and keeps the median cheap.
     let near = |x: f32| {
         let a = x.abs();

@@ -108,12 +108,16 @@ fn decode_stream(raw: &[C32], fs: f64, chunk: usize, out: Option<&Path>, verbose
     let mut d = Decoder::at(fs);
     let mut frames = vec![];
     let mut n = 0;
+    let (mut lag, mut burst, mut worst) = (0u64, Duration::ZERO, Duration::ZERO);
     for c in raw.chunks(chunk).map(Some).chain([None]) {
         match c {
             Some(c) => d.push(c, &mut frames),
             None => d.finish(&mut frames),
         }
         for f in frames.drain(..) {
+            lag += f.ready - f.last;
+            burst += f.latency;
+            worst = worst.max(f.latency);
             emit(n, &f.slots, &f.picture, out, verbose);
             n += 1;
         }
@@ -121,6 +125,15 @@ fn decode_stream(raw: &[C32], fs: f64, chunk: usize, out: Option<&Path>, verbose
     if verbose {
         let (cfo, whole) = d.locked().unwrap_or((0.0, 0));
         println!("stream: chunk {chunk} locks {} cfo {cfo:.3} Hz ({whole:+} whole bins) frames {n}", d.locks);
+        let sym = wvrx::digital::consts::SYM as f64 / wvrx::digital::consts::FS * 1e3;
+        let k = n.max(1) as f64;
+        println!(
+            "latency: last needed symbol to picture {:.1} symbols ({:.2} ms of signal) plus a decode burst of {:.2} ms (worst {:.2} ms)",
+            lag as f64 / k,
+            lag as f64 / k * sym,
+            burst.as_secs_f64() * 1e3 / k,
+            worst.as_secs_f64() * 1e3
+        );
     }
     d.stages
 }

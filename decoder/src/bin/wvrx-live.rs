@@ -222,6 +222,12 @@ fn main() {
             "none"
         };
         let (pic, ready) = if mode == "digital" { (&digital_pic, &mut ready_digital) } else { (&analog_pic, &mut ready_an) };
+        // A new digital picture goes out now rather than on the next tick, and the ticks follow it: the VTX's 60 frames
+        // a second then pace the output, a frame's wait drops from up to 17 ms to the decode, and the rate holds as
+        // long as pictures keep coming (a quarter frame of jitter is allowed).
+        if mode == "digital" && ready.is_some() && t >= next_out - 0.75 / canvas::RATE {
+            next_out = t;
+        }
         while t >= next_out {
             next_out += 1.0 / canvas::RATE;
             if video_out && write_frame(&mut out, &pic.data).is_err() {

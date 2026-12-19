@@ -6,6 +6,7 @@ use super::codec::{Codec, Conceal, Picture};
 use super::consts::*;
 use super::frame::{FrameSlots, decode_frame};
 use super::modes;
+use super::rows::{Carry, FrameStream};
 use super::resample::Resampler;
 use super::sync::{Demod, cfo_of, coherence, cp_corr, cp_sync};
 use num_complex::Complex32 as C32;
@@ -33,6 +34,12 @@ pub struct Frame {
     pub picture: Picture,
     /// The frame's first training symbol, counted from the start of the stream's symbols.
     pub symbol: u64,
+    /// The last symbol the frame needed (its X symbol, or its last data symbol without one), and the symbols received
+    /// when its picture was ready.
+    pub last: u64,
+    pub ready: u64,
+    /// Time from starting the picture's decode, once its symbols were all in, to the picture.
+    pub latency: Duration,
 }
 
 struct Lock {
@@ -73,6 +80,11 @@ pub struct Decoder {
     /// The last training run, waiting for the next one (its frame needs the X symbol just before it).
     pending: Option<(u64, u64)>,
     pub codec: Codec,
+    /// Decode each frame as its symbols arrive (rows::FrameStream) instead of all at once when the next training run
+    /// is complete; WVRX_ROWS=0 for the whole-frame path.
+    pub rows: bool,
+    cur: Option<FrameStream>,
+    carry: Carry,
     /// Time in resample, sync (acquire and track), spectra, runs, then decode_frame's four stages, then the codec.
     pub stages: [Duration; 9],
     pub locks: u32,
@@ -102,6 +114,9 @@ impl Decoder {
             run_start: None,
             pending: None,
             codec: Codec::new(Conceal::from_env()),
+            rows: std::env::var("WVRX_ROWS").map_or(true, |v| v != "0"),
+            cur: None,
+            carry: Carry::default(),
             stages: [Duration::ZERO; 9],
             locks: 0,
         }
@@ -144,6 +159,10 @@ impl Decoder {
     /// At the end of the stream: the last frame, without its X symbol.
     pub fn finish(&mut self, out: &mut Vec<Frame>) {
         let mut tm = Instant::now();
+        if self.rows {
+            self.finish_cur(None, out);
+            return;
+        }
         if let Some(p) = self.pending.take() {
             self.decode(p, None, out, &mut tm);
         }
@@ -192,6 +211,8 @@ impl Decoder {
         self.spec0 = self.nsym;
         self.run_start = None;
         self.pending = None;
+        self.cur = None;
+        self.carry = Carry::default();
         self.locks += 1;
         true
     }
@@ -222,9 +243,25 @@ impl Decoder {
             if self.spec.len() >= 2 {
                 let k = self.spec.len();
                 let cs = coherence(&self.spec[k - 2], &self.spec[k - 1]);
+                let was = self.run_start;
                 self.run_step(self.nsym - 2, cs, out, tm);
+                if self.rows
+                    && was.is_none()
+                    && let Some(rs) = self.run_start
+                {
+                    self.run_begins(rs, out);
+                    *tm = Instant::now();
+                }
             }
-            if let Some(p) = self.pending
+            if self.rows {
+                self.lap(3, tm);
+                self.feed();
+                if self.cur.as_ref().is_some_and(|c| self.nsym > c.a + STALE_AFTER) {
+                    self.finish_cur(None, out);
+                }
+                // feed and finish_cur keep their own time
+                *tm = Instant::now();
+            } else if let Some(p) = self.pending
                 && self.nsym > p.0 + STALE_AFTER
             {
                 self.pending = None;
@@ -261,9 +298,73 @@ impl Decoder {
         // Until a frame's length is known the clock moves only at its first data symbol.
         let open = self.pending.map_or(1, |p| (run.0 - p.0).saturating_sub(SHIFT_GUARD + (run.1 - run.0)));
         l.open_until = self.nsym + open.max(1);
-        if let Some(p) = self.pending.replace(run) {
+        let prev = self.pending.replace(run);
+        if self.rows {
+            // X was taken when this run began, unless the frame's length looked wrong then.
+            if self.cur.is_some() {
+                self.lap(3, tm);
+                let x = run.0.checked_sub(2).filter(|&x| x >= self.spec0);
+                self.finish_cur(x, out);
+                *tm = Instant::now();
+            }
+            let m = modes::detect((run.1 - run.0) as usize, None);
+            if run.0 >= self.spec0 + 1 {
+                self.lap(3, tm);
+                let r = |s: u64| (s - self.spec0) as usize;
+                let train = &self.spec[r(run.0) + 1..r(run.1) - 1];
+                let doubt = self.codec.conceal == Conceal::Damage;
+                let c = FrameStream::new(train, run.0, run.1, m, doubt, &mut self.codec);
+                self.stages[5] += c.started;
+                *tm = Instant::now();
+                self.cur = Some(c);
+            }
+            return;
+        }
+        if let Some(p) = prev {
             self.decode(p, Some(run.0), out, tm);
         }
+    }
+
+    /// A training run may be starting at symbol rs: if the open frame has all its data and is about the mode's length,
+    /// its X is rs - 2 and the frame can finish now, not when the run ends.
+    fn run_begins(&mut self, rs: u64, out: &mut Vec<Frame>) {
+        let Some(c) = &self.cur else { return };
+        let m = c.mode;
+        let len = (rs - c.a) as f32;
+        if c.received() == m.ndata && rs >= c.b + m.ndata as u64 + 2 && (len - m.frame_symbols).abs() < 3.0 {
+            let x = rs - 2;
+            self.finish_cur((x >= self.spec0).then_some(x), out);
+        }
+    }
+
+    /// Hands the open frame its data symbols as they arrive.
+    fn feed(&mut self) {
+        let Some(c) = &mut self.cur else { return };
+        let s = c.b + c.received() as u64;
+        if c.received() < c.mode.ndata && s < self.nsym && s >= self.spec0 {
+            let t0 = Instant::now();
+            c.push(&self.spec[(s - self.spec0) as usize], &mut self.carry, &mut self.codec);
+            self.stages[8] += t0.elapsed();
+        }
+    }
+
+    fn finish_cur(&mut self, x: Option<u64>, out: &mut Vec<Frame>) {
+        let Some(c) = self.cur.take() else { return };
+        // As the whole-frame path: a frame whose data didn't all arrive (lock lost, stream ended) is dropped.
+        if c.received() < c.mode.ndata {
+            return;
+        }
+        let t0 = Instant::now();
+        let (a, last) = (c.a, x.unwrap_or(c.b + c.received() as u64 - 1));
+        let xs = x.map(|x| self.spec[(x - self.spec0) as usize]);
+        let (slots, picture) = c.finish(xs.as_ref(), &mut self.carry, &mut self.codec);
+        let latency = t0.elapsed();
+        self.stages[8] += latency;
+        for k in 0..4 {
+            self.stages[4 + k] += slots.stages[k];
+            self.stages[8] = self.stages[8].saturating_sub(slots.stages[k]);
+        }
+        out.push(Frame { slots, picture, symbol: a, last, ready: self.nsym, latency });
     }
 
     fn decode(&mut self, (a, b): (u64, u64), nxt: Option<u64>, out: &mut Vec<Frame>, tm: &mut Instant) {
@@ -271,6 +372,7 @@ impl Decoder {
         if a < self.spec0 || b + m.ndata as u64 > self.nsym {
             return;
         }
+        let t0 = Instant::now();
         let r = |s: u64| (s - self.spec0) as usize;
         let f = decode_frame(&self.spec, r(a), r(b), nxt.map(r), m, self.codec.conceal == Conceal::Damage);
         for k in 0..4 {
@@ -279,7 +381,8 @@ impl Decoder {
         *tm = Instant::now();
         let picture = self.codec.picture(m, &f.slots, &f.doubt);
         self.lap(8, tm);
-        out.push(Frame { slots: f, picture, symbol: a });
+        let last = nxt.map_or(b + m.ndata as u64 - 1, |n| n - 2);
+        out.push(Frame { slots: f, picture, symbol: a, last, ready: self.nsym, latency: t0.elapsed() });
     }
 
     /// Spectra before the pending run (or the current one, or the last symbol) are done with.
@@ -391,6 +494,35 @@ mod tests {
         let l = d.lock.as_ref().expect("still locked");
         let err = starts.iter().map(|&s| s as i64 - l.next as i64).min_by_key(|e| e.abs()).unwrap();
         assert!(err.abs() <= 3, "clock {err} samples off after {} samples of drift", 1600 / 60);
+    }
+
+    /// On a real capture (WVRX_TEST_CAPTURE, a C5 .bin or Wi-Fi .aviq at 40 MS/s; skipped without one): the row path
+    /// finds the same frames, offsets and rotations as the whole-frame path, over 90 % of the same slots, and has each
+    /// picture within a few symbols of its X symbol.
+    #[test]
+    fn rows_match_the_whole_frame_path() {
+        let Ok(path) = std::env::var("WVRX_TEST_CAPTURE") else { return };
+        let raw = crate::iq::read(std::path::Path::new(&path)).unwrap();
+        let run = |rows: bool| {
+            let mut d = Decoder::new();
+            d.rows = rows;
+            let mut out = vec![];
+            for c in raw.chunks(8192) {
+                d.push(c, &mut out);
+            }
+            d.finish(&mut out);
+            out
+        };
+        let (whole, rows) = (run(false), run(true));
+        assert_eq!(whole.len(), rows.len());
+        let (mut diff, mut n) = (0usize, 0usize);
+        for (w, r) in whole.iter().zip(&rows) {
+            assert_eq!((w.symbol, w.slots.o0, w.slots.rot), (r.symbol, r.slots.o0, r.slots.rot));
+            assert!(r.ready - r.last <= 4, "picture {} symbols after X", r.ready - r.last);
+            diff += w.slots.slots.iter().zip(&r.slots.slots).filter(|(a, b)| (*a ^ *b) & 15 != 0).count();
+            n += w.slots.slots.len();
+        }
+        assert!(diff * 10 < n, "{diff} of {n} slots differ");
     }
 
     #[test]
