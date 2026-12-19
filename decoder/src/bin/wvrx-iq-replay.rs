@@ -1,14 +1,17 @@
 //! A stand-in for wvrx-iq: plays captures as an AVIQ stream at their real rate, for testing wvrx-live and the
 //! server without an adapter. Each pass through a looped capture is a new generation, as a restarted stream would be.
 //!
-//! Captures are 40 MS/s (--fs to say otherwise). --half starts at 20 MS/s, as the adapter runs for analog; like
+//! Captures are 40 MS/s (--fs to say otherwise). `synth:ntsc` in place of a capture is FM NTSC colour bars made up here
+//! at 40 MS/s, for testing analog timing without a capture; it loops without a new generation. --half starts at 20 MS/s, as the adapter runs for analog; like
 //! wvrx-iq, it takes `mode digital|analog` and `rate 20|40` on stdin, and ignores `freq`. --switch S plays the next
 //! capture every S seconds, as if the VTX changed. --snr DB adds noise and --cfo HZ a carrier offset, to imitate a
 //! weaker signal or another crystal. --seconds stops after that much signal. --digital-rate 20 keeps `mode digital` at
-//! 20 MS/s; every mode command is a retune, a new generation.
+//! 20 MS/s; every mode command is a retune, a new generation. Each frame carries the host time it was written at, as
+//! wvrx-iq stamps a bank's arrival. --drop-every N leaves out every Nth bank, its seq skipped, as a lost USB bank;
+//! --stamp-jitter MS makes each stamp up to that much late, as USB delivery would.
 
 use wvrx::analog::demod::Halfband;
-use wvrx::aviq::{Header, write_frame};
+use wvrx::aviq::{Header, host_now_us, write_frame};
 use num_complex::Complex32 as C32;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -24,6 +27,7 @@ fn main() {
     let mut paths = vec![];
     let (mut fs, mut looped, mut fast, mut seconds) = (40e6, false, false, f64::INFINITY);
     let (mut switch, mut snr, mut cfo) = (None::<f64>, None::<f32>, 0f64);
+    let (mut drop_every, mut dropped, mut jitter_us) = (0u64, false, 0f64);
     let num = |v: Option<String>, what: &str| -> f64 { v.and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{what}")) };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -35,25 +39,32 @@ fn main() {
             "--switch" => switch = Some(num(args.next(), "--switch S")),
             "--snr" => snr = Some(num(args.next(), "--snr DB") as f32),
             "--cfo" => cfo = num(args.next(), "--cfo HZ"),
+            "--drop-every" => drop_every = num(args.next(), "--drop-every N") as u64,
+            "--stamp-jitter" => jitter_us = num(args.next(), "--stamp-jitter MS") * 1e3,
             "--digital-rate" => DIGITAL20.store(num(args.next(), "--digital-rate 20|40") < 30.0, Ordering::Relaxed),
             _ => paths.push(PathBuf::from(a)),
         }
     }
     if paths.is_empty() {
         eprintln!(
-            "usage: wvrx-iq-replay CAPTURE.cs16|.bin|.aviq... [--fs HZ] [--half] [--loop] [--switch S] [--snr DB] [--cfo HZ] [--digital-rate 20|40] [--fast] [--seconds S]"
+            "usage: wvrx-iq-replay CAPTURE.cs16|.bin|.aviq... [--fs HZ] [--half] [--loop] [--switch S] [--snr DB] [--cfo HZ] [--digital-rate 20|40] [--drop-every N] [--stamp-jitter MS] [--fast] [--seconds S]"
         );
         std::process::exit(2);
     }
     let caps: Vec<Vec<C32>> = paths
         .iter()
         .map(|p| {
+            if p.as_os_str() == "synth:ntsc" {
+                return synth_ntsc(fs);
+            }
             wvrx::iq::read(p).unwrap_or_else(|e| {
                 eprintln!("{}: {e}", p.display());
                 std::process::exit(1);
             })
         })
         .collect();
+    // Made-up signal joins up seamlessly with itself, so looping it is no restart.
+    let seamless = paths.iter().all(|p| p.as_os_str() == "synth:ntsc");
     std::thread::spawn(commands);
     let mut out = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
     let t0 = Instant::now();
@@ -91,8 +102,10 @@ fn main() {
             } else {
                 (&x[..], fs)
             };
-            let h = Header { generation, seq, fs: rate, ..Default::default() };
-            if write_frame(&mut out, &h, data).is_err() {
+            let late = if jitter_us > 0.0 { (noise.uniform() * jitter_us) as u64 } else { 0 };
+            let h = Header { flags: dropped as u16, generation, seq, fs: rate, host_us: host_now_us() + late, ..Default::default() };
+            dropped = drop_every > 0 && seq % drop_every == drop_every - 1;
+            if !dropped && write_frame(&mut out, &h, data).is_err() {
                 return;
             }
             seq += 1;
@@ -112,11 +125,11 @@ fn main() {
                 next_switch = next_switch.map(|n| n + (switch.unwrap() * fs) as u64);
                 cur = (cur + 1) % caps.len();
                 noise = Noise::new(snr, &caps[cur]);
-                generation += 1;
+                generation += !seamless as u32;
                 break;
             }
         }
-        generation += 1;
+        generation += !seamless as u32;
         if !looped && switch.is_none() && cur + 1 == caps.len() {
             break;
         }
@@ -178,4 +191,35 @@ impl Noise {
         self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((self.seed >> 11) as f64 / (1u64 << 53) as f64).max(1e-12)
     }
+}
+
+/// Six frames of FM NTSC colour bars at fs, which repeat seamlessly: white is 3 MHz above blanking and the sync tip
+/// 1.2 MHz below, near an analog VTX's deviation, at an amplitude like the adapter's.
+fn synth_ntsc(fs: f64) -> Vec<C32> {
+    let (h, fsc) = (63.555_556e-6, 3_579_545.45);
+    let rgb = [(0.75, 0.75, 0.75), (0.75, 0.75, 0.0), (0.0, 0.75, 0.75), (0.0, 0.75, 0.0), (0.75, 0.0, 0.75), (0.75, 0.0, 0.0), (0.0, 0.0, 0.75)];
+    let n = (6.0 * 525.0 * h * fs).round() as usize;
+    let mut phase = 0f64;
+    (0..n)
+        .map(|k| {
+            let t = k as f64 / fs;
+            let half = (t / (h / 2.0)) as usize % 1050;
+            let (tl, w) = (t % h, 2.0 * std::f64::consts::PI * fsc * t);
+            let ire = if (6..12).contains(&half) || (531..537).contains(&half) {
+                if t % (h / 2.0) < h / 2.0 - 4.7e-6 { -40.0 } else { 0.0 }
+            } else if tl < 4.7e-6 {
+                -40.0
+            } else if (5.3e-6..7.8e-6).contains(&tl) {
+                -20.0 * w.sin()
+            } else if (9.4e-6..62e-6).contains(&tl) {
+                let (r, g, b) = rgb[((tl - 9.4e-6) / 52.6e-6 * 7.0) as usize];
+                let y = 0.299 * r + 0.587 * g + 0.114 * b;
+                7.5 + 92.5 * y + 92.5 * (0.492 * (b - y) * w.sin() + 0.877 * (r - y) * w.cos())
+            } else {
+                0.0
+            };
+            phase = (phase + 2.0 * std::f64::consts::PI * 0.03e6 * ire / fs) % (2.0 * std::f64::consts::PI);
+            C32::new(40.0 * phase.cos() as f32, 40.0 * phase.sin() as f32)
+        })
+        .collect()
 }

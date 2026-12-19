@@ -1,4 +1,5 @@
-//! The byte stream wvrx-iq writes: frames of a 40-byte header and int16 I, Q samples (12-bit values).
+//! The byte stream wvrx-iq writes: frames of a header (40 bytes in version 1, 48 in version 2) and int16 I, Q samples
+//! (12-bit values).
 
 use num_complex::Complex32 as C32;
 use std::f64::consts::PI;
@@ -17,7 +18,11 @@ pub struct Header {
     pub fs: f64,
     /// Requested frequency less the hardware centre: mix by -shift_hz to bring the signal to 0 Hz.
     pub shift_hz: f64,
+    /// Version 2: when the bank's last sample reached the host, CLOCK_UPTIME_RAW in µs; 0 when unknown.
+    pub host_us: u64,
 }
+
+pub const VERSION: u16 = 2;
 
 impl Header {
     pub fn dropped(&self) -> bool {
@@ -32,8 +37,16 @@ pub fn read_frame(r: &mut impl Read, iq: &mut Vec<C32>, raw: &mut Vec<u8>) -> io
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         r => r?,
     }
-    if &h[..4] != MAGIC || u16::from_le_bytes([h[4], h[5]]) != 1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not an AVIQ v1 stream"));
+    let version = u16::from_le_bytes([h[4], h[5]]);
+    if &h[..4] != MAGIC || !(1..=VERSION).contains(&version) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not an AVIQ v1 or v2 stream"));
+    }
+    let mut host = [0u8; 8];
+    if version >= 2 {
+        match r.read_exact(&mut host) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            r => r?,
+        }
     }
     let u32_at = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
     let u64_at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
@@ -44,6 +57,7 @@ pub fn read_frame(r: &mut impl Read, iq: &mut Vec<C32>, raw: &mut Vec<u8>) -> io
         seq: u64_at(16),
         fs: f64::from_bits(u64_at(24)),
         shift_hz: f64::from_bits(u64_at(32)),
+        host_us: u64::from_le_bytes(host),
     };
     raw.resize(hd.samples as usize * 4, 0);
     // A source that stops mid-frame has just ended.
@@ -60,21 +74,52 @@ pub fn read_frame(r: &mut impl Read, iq: &mut Vec<C32>, raw: &mut Vec<u8>) -> io
 
 /// Writes one frame; `iq` in the `.cs16` reader's units.
 pub fn write_frame(w: &mut impl Write, h: &Header, iq: &[C32]) -> io::Result<()> {
-    let mut b = Vec::with_capacity(40 + 4 * iq.len());
+    let mut b = Vec::with_capacity(48 + 4 * iq.len());
     b.extend_from_slice(MAGIC);
-    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&VERSION.to_le_bytes());
     b.extend_from_slice(&h.flags.to_le_bytes());
     b.extend_from_slice(&h.generation.to_le_bytes());
     b.extend_from_slice(&(iq.len() as u32).to_le_bytes());
     b.extend_from_slice(&h.seq.to_le_bytes());
     b.extend_from_slice(&h.fs.to_le_bytes());
     b.extend_from_slice(&h.shift_hz.to_le_bytes());
+    b.extend_from_slice(&h.host_us.to_le_bytes());
     for v in iq {
         let q = |x: f32| ((x * 16.0).round().clamp(-2048.0, 2047.0) as i16).to_le_bytes();
         b.extend_from_slice(&q(v.re));
         b.extend_from_slice(&q(v.im));
     }
     w.write_all(&b)
+}
+
+/// The host clock wvrx-iq stamps banks with: CLOCK_UPTIME_RAW on macOS (the clock AVFoundation and the lap timer use),
+/// CLOCK_MONOTONIC_RAW elsewhere, in µs.
+pub fn host_now_us() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: u32) -> u64;
+        }
+        const CLOCK_UPTIME_RAW: u32 = 8;
+        // SAFETY: a plain libc call.
+        unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
+        }
+        const CLOCK_MONOTONIC_RAW: i32 = 4;
+        let mut ts = Timespec { sec: 0, nsec: 0 };
+        // SAFETY: ts is a valid out pointer.
+        unsafe { clock_gettime(CLOCK_MONOTONIC_RAW, &mut ts) };
+        ts.sec as u64 * 1_000_000 + ts.nsec as u64 / 1000
+    }
 }
 
 /// Mixes the requested frequency to 0 Hz: a rotating phasor, renormalised each block.
@@ -161,13 +206,26 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let h = Header { flags: 1, generation: 3, samples: 2, seq: 9, fs: 20e6, shift_hz: -2.5e6 };
+        let h = Header { flags: 1, generation: 3, samples: 2, seq: 9, fs: 20e6, shift_hz: -2.5e6, host_us: 1_234_567 };
         let iq = vec![C32::new(1.0, -2.0), C32::new(127.9375, -128.0)];
         let mut b = vec![];
         write_frame(&mut b, &h, &iq).unwrap();
         let (mut got, mut raw) = (vec![], vec![]);
         assert_eq!(read_frame(&mut &b[..], &mut got, &mut raw).unwrap(), Some(h));
         assert_eq!(got, iq);
+    }
+
+    #[test]
+    fn reads_version_1() {
+        let mut b = vec![];
+        write_frame(&mut b, &Header { samples: 1, seq: 4, fs: 20e6, ..Default::default() }, &[C32::new(1.0, 2.0)]).unwrap();
+        // A version 1 frame is the same less the host time.
+        b.drain(40..48);
+        b[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let (mut got, mut raw) = (vec![], vec![]);
+        let h = read_frame(&mut &b[..], &mut got, &mut raw).unwrap().unwrap();
+        assert_eq!((h.seq, h.host_us), (4, 0));
+        assert_eq!(got, vec![C32::new(1.0, 2.0)]);
     }
 
     #[test]

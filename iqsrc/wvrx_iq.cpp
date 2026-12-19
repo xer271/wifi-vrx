@@ -5,10 +5,12 @@
 //           [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] [--digital-start-gain DB] [--fast-attack]
 //   wvrx-iq --list
 //
-// stdout: frames of a 40-byte header (AVIQ, u16 version 1, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
-// f64 shift_hz; little-endian) and then the samples as int16 I, Q (the 12-bit values, unscaled). flags bit 0: a
-// bank was dropped before this one. shift_hz: the requested frequency less the hardware centre, which the
-// consumer mixes to 0 Hz. gen changes when the stream restarts (reset any lock).
+// stdout: frames of a 48-byte header (AVIQ, u16 version 2, u16 flags, u32 gen, u32 samples, u64 seq, f64 fs,
+// f64 shift_hz, u64 host_us; little-endian) and then the samples as int16 I, Q (the 12-bit values, unscaled). flags
+// bit 0: a bank was dropped before this one. seq counts every bank, lost ones too, so a gap says how many were lost.
+// shift_hz: the requested frequency less the hardware centre, which the consumer mixes to 0 Hz. gen changes when the
+// stream restarts (reset any lock). host_us: when the bank reached the host, CLOCK_UPTIME_RAW (macOS) or
+// CLOCK_MONOTONIC_RAW in µs.
 // stdin, one command a line: "freq MHZ", "gain DB", "agc", "auto" (host gain control, the default), "rate 20|40",
 // "mode digital" (--digital-rate, default 40 MS/s, the digital video centre offset and level) or "mode analog" (back). stderr: a JSON status line a second.
 // Host gain control measures the level every 4,000,000 words (100 ms at 40 MS/s, 200 ms at analog's 20) and steps
@@ -26,6 +28,7 @@
 #include <cmath>
 #include <cctype>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -57,21 +60,38 @@ struct Slot {
   size_t bytes;
   BankMeta meta;
   bool dropped_before;
+  uint64_t seq; // meta.seq plus every bank lost before it
+  uint64_t host_us;
 };
 
 #pragma pack(push, 1)
 struct Header {
   char magic[4] = {'A', 'V', 'I', 'Q'};
-  uint16_t version = 1;
+  uint16_t version = 2;
   uint16_t flags = 0;
   uint32_t gen = 0;
   uint32_t samples = 0;
   uint64_t seq = 0;
   double fs = 0;
   double shift_hz = 0;
+  uint64_t host_us = 0;
 };
 #pragma pack(pop)
-static_assert(sizeof(Header) == 40);
+static_assert(sizeof(Header) == 48);
+
+// The clock the lap timer stamps video and RSSI with, so a bank's time lines up with both.
+uint64_t host_now_us() {
+#ifdef __APPLE__
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+#else
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+  return uint64_t(ts.tv_sec) * 1000000 + uint64_t(ts.tv_nsec) / 1000;
+#endif
+}
+
+// Banks lost before the ones still to come: shipped late upstream, or no room in the ring.
+std::atomic<uint64_t> lost_banks{0};
 
 std::vector<Slot> ring(kRing);
 std::atomic<uint64_t> head{0}, tail{0}, drops{0};
@@ -400,13 +420,16 @@ int main(int argc, char **argv) {
   std::fprintf(stderr, "{\"ev\":\"open\",\"ok\":1,\"chip\":\"%s\",\"superspeed\":%d,\"paths\":%d}\n", caps.chip.c_str(),
                caps.superspeed, caps.paths);
   rx.start([](const uint8_t *bank, size_t n, const BankMeta &m) {
+    const uint64_t now = host_now_us();
     if (m.skipped) {
       drops += m.skipped;
+      lost_banks += m.skipped;
       drop_pending = true;
     }
     const uint64_t h = head.load(std::memory_order_relaxed);
     if (h - tail.load(std::memory_order_acquire) >= kRing) {
       drops++;
+      lost_banks++;
       drop_pending = true;
       return;
     }
@@ -415,6 +438,8 @@ int main(int argc, char **argv) {
     std::memcpy(s.data, bank, s.bytes);
     s.meta = m;
     s.dropped_before = drop_pending.exchange(false);
+    s.seq = m.seq + lost_banks.load();
+    s.host_us = now;
     head.store(h + 1, std::memory_order_release);
     cv.notify_one();
   });
@@ -537,7 +562,8 @@ int main(int argc, char **argv) {
     skip_pending = false;
     h.gen = s.meta.gen;
     h.samples = static_cast<uint32_t>(words);
-    h.seq = s.meta.seq;
+    h.seq = s.seq;
+    h.host_us = s.host_us;
     h.fs = s.meta.fs;
     h.shift_hz = carrier - s.meta.centre_hz;
     tail.store(t + 1, std::memory_order_release);
