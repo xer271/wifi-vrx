@@ -11,36 +11,31 @@
   body { margin: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
   #strip { position: fixed; z-index: 2; top: 4px; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: 2px 8px; border-radius: 4px; background: rgb(0 0 0 / 0.65); color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
   main { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr)); grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr)); gap: 2px; background: #000; }
-  /* Each cell docks its controls in whatever room the video's shape leaves (side or bottom), or overlays them on hover. */
-  .rx { position: relative; display: flex; gap: 2px; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg); }
-  .rx[data-dock="bottom"] { flex-direction: column; }
+  .rx { position: relative; display: flex; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg); }
   .screen { flex: 1; min-width: 0; min-height: 0; container-type: size; display: grid; place-items: center; }
   .video { --ar: 16 / 9; position: relative; width: min(100cqw, 100cqh * var(--ar)); aspect-ratio: var(--ar); background: #000; }
   .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; pointer-events: none; }
   .info { position: absolute; z-index: 1; top: 4px; left: 4px; max-width: calc(100% - 8px); display: flex; align-items: center; gap: 6px; padding: 2px 6px; border-radius: 4px; background: rgb(0 0 0 / 0.6); white-space: nowrap; font-size: 12px; }
   .id { color: var(--muted); font-weight: 600; }
-  .ch { font-size: 14px; font-weight: 700; letter-spacing: 0.5px; }
+  .ch { padding: 0 4px; border-color: transparent; background: none; font-size: 14px; font-weight: 700; letter-spacing: 0.5px; }
+  .ch.open { border-color: var(--accent); }
   .mhz { color: var(--muted); }
-  .pill, .mode { flex: none; padding: 0 4px; border-radius: 3px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); }
+  .pill { flex: none; padding: 0 4px; border-radius: 3px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); }
   .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
   .pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
   .pill.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
-  .mode.analog { color: #f0883e; border-color: color-mix(in srgb, #f0883e 50%, transparent); }
-  .mode.digital { color: #bc8cff; border-color: color-mix(in srgb, #bc8cff 50%, transparent); }
+  .pill.analog { color: #f0883e; border-color: color-mix(in srgb, #f0883e 50%, transparent); }
+  .pill.digital { color: #bc8cff; border-color: color-mix(in srgb, #bc8cff 50%, transparent); }
   .extra { display: none; align-items: center; gap: 6px; min-width: 0; }
   .meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; }
   .rx:hover .extra, .rx.show .extra { display: flex; }
-  .tune { flex: none; display: flex; gap: 2px; }
-  .rx[data-dock="side"] .tune { width: 50px; flex-direction: column; }
-  .rx[data-dock="bottom"] .tune { height: 30px; }
-  .rx[data-dock="over"] .tune { position: absolute; z-index: 1; left: 4px; right: 4px; bottom: 4px; height: 30px; padding: 2px; border-radius: 5px; background: rgb(0 0 0 / 0.7); display: none; }
-  .rx[data-dock="over"]:hover .tune, .rx[data-dock="over"].show .tune { display: flex; }
-  select { padding: 2px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; text-align: center; }
+  .picker { position: absolute; z-index: 3; top: 30px; left: 4px; max-width: calc(100% - 8px); max-height: calc(100% - 34px); overflow: auto; display: grid; grid-template-columns: auto repeat(8, minmax(40px, 1fr)); gap: 2px; padding: 4px; border-radius: 5px; background: rgb(0 0 0 / 0.85); }
+  .picker[hidden] { display: none; }
+  .picker .band { align-self: center; padding: 0 4px; color: var(--muted); font-weight: 700; }
+  .picker button { padding: 3px 2px; line-height: 1.1; font-size: 13px; }
   button { padding: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
   button:hover { border-color: var(--accent); }
   button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .tune button { flex: 1; min-width: 0; min-height: 0; max-height: 56px; line-height: 1.1; font-size: 13px; }
-  .rx:not([data-dock="side"]) .tune select { flex: 0 0 44px; }
   button small { display: block; font-weight: 400; font-size: 10px; color: var(--muted); }
   button.on small { color: #dbe9ff; }
   .copy { padding: 0 5px; font-size: 11px; font-weight: 400; color: var(--muted); }
@@ -90,36 +85,17 @@ async function setRate(id, which, msps) {
   refresh();
 }
 
-const stacked = matchMedia('(max-width: 800px) and (orientation: portrait)');
-const SIDE = 52, BOTTOM = 32;
-
-// The video always gets the largest box of its shape that fits the whole cell; controls go in the room left over.
-function dock(c) {
-  const { width: w, height: h } = c.root.getBoundingClientRect();
-  if (!w || !h) return;
-  let mode = 'over', padX = 0, padY = 0;
-  if (stacked.matches) mode = 'bottom';
-  else if (w - h * c.ar >= SIDE) [mode, padX] = ['side', (w - h * c.ar - SIDE) / 2];
-  else if (h - w / c.ar >= BOTTOM) [mode, padY] = ['bottom', (h - w / c.ar - BOTTOM) / 2];
-  c.root.dataset.dock = mode;
-  // Padding the spare room evenly keeps the controls against the video rather than at the cell's edge.
-  c.root.style.padding = `${Math.floor(padY)}px ${Math.floor(padX)}px`;
-}
-const docker = new ResizeObserver((entries) => entries.forEach((e) => dock(e.target.card)));
-stacked.addEventListener('change', () => cards.forEach(dock));
-
 function card(rx) {
-  const c = { root: el('section', 'rx'), band: null, ar: rx.width && rx.height ? rx.width / rx.height : 16 / 9 };
-  c.root.card = c;
+  const c = { root: el('section', 'rx'), ar: rx.width && rx.height ? rx.width / rx.height : 16 / 9 };
   const info = el('div', 'info');
-  c.ch = el('span', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill'); c.mode = el('span', 'mode'); c.meta = el('span', 'meta');
+  c.ch = el('button', 'ch'); c.mhz = el('span', 'mhz'); c.pill = el('span', 'pill'); c.meta = el('span', 'meta');
   const extra = el('span', 'extra');
   // Analog video after the discriminator at 10 or 20 MS/s; a change restarts this receiver.
   c.analog = el('button', 'copy');
   c.analog.onclick = (e) => { e.stopPropagation(); setRate(rx.id, 'analog', c.last.analog_msps === 20 ? 10 : 20); };
   c.digital = el('button', 'copy');
   c.digital.onclick = (e) => { e.stopPropagation(); setRate(rx.id, 'digital', c.last.digital_msps === 20 ? 40 : 20); };
-  extra.append(c.mhz, c.mode, c.meta, c.analog, c.digital, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
+  extra.append(c.mhz, c.meta, c.analog, c.digital, copyButton('RTSP', rx.rtsp), copyButton('RTMP', rx.rtmp));
   info.append(el('span', 'id', rx.id), c.ch, c.pill, extra);
   const screen = el('div', 'screen');
   const video = el('div', 'video');
@@ -128,26 +104,48 @@ function card(rx) {
   c.frame.allow = 'autoplay';
   c.src = rx.webrtc + '?controls=false&muted=true&autoplay=true&playsinline=true';
   c.frame.src = c.src;
-  video.append(c.frame, info);
+  c.picker = picker(rx.id, c);
+  c.ch.title = 'Change channel';
+  c.ch.onclick = (e) => {
+    e.stopPropagation();
+    const open = c.picker.hidden;
+    closePickers();
+    c.picker.hidden = !open;
+    c.ch.classList.toggle('open', open);
+  };
+  video.append(c.frame, info, c.picker);
   screen.append(video);
   // Hover shows the overlays; a tap does the same on touch screens.
   screen.onclick = () => c.root.classList.toggle('show');
-  const column = el('div', 'tune');
-  c.bandSelect = el('select');
-  c.bandSelect.title = 'Band';
-  c.bandSelect.append(...bands.map(b => el('option', '', b.name)));
-  c.bandSelect.onchange = () => { c.band = c.bandSelect.value; draw(c, c.last); };
-  column.append(c.bandSelect);
-  c.chanButtons = [...Array(8)].map((_, i) => {
-    const btn = el('button');
-    btn.onclick = () => tune(rx.id, (c.band || c.last.channel[0]) + (i + 1));
-    column.append(btn);
-    return btn;
-  });
-  c.root.append(screen, column);
-  docker.observe(c.root, { box: 'border-box' });
+  c.root.append(screen);
   return c;
 }
+
+function picker(id, c) {
+  const p = el('div', 'picker');
+  p.hidden = true;
+  p.onclick = (e) => e.stopPropagation();
+  c.chanButtons = new Map();
+  for (const b of bands) {
+    p.append(el('span', 'band', b.name));
+    b.mhz.forEach((mhz, i) => {
+      const name = b.name + (i + 1);
+      const btn = el('button');
+      btn.innerHTML = `${name}<small>${mhz}</small>`;
+      btn.title = `Tune to ${name}, ${mhz} MHz`;
+      btn.onclick = () => { closePickers(); tune(id, name); };
+      c.chanButtons.set(name, btn);
+      p.append(btn);
+    });
+  }
+  return p;
+}
+
+function closePickers() {
+  cards.forEach((c) => { c.picker.hidden = true; c.ch.classList.remove('open'); });
+}
+document.addEventListener('click', closePickers);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePickers(); });
 
 function copyButton(label, text) {
   const copy = el('button', 'copy', label);
@@ -160,38 +158,29 @@ function copyButton(label, text) {
   return copy;
 }
 
+// The mode pill doubles as the lock indicator: coloured when locked, grey when there is no signal.
 function status(rx) {
   if (rx.state === 'restarting') return ['restarting', 'warn', rx.error || ''];
   if (rx.state !== 'running') return [rx.state, 'bad', rx.error || ''];
   if (!rx.live) return ['starting', 'warn', ''];
-  return rx.live.locked ? ['locked', 'ok', ''] : ['no signal', 'bad', ''];
+  const mode = rx.mode && rx.mode !== 'none' ? rx.mode : '';
+  if (rx.live.locked) return [mode || 'locked', mode || 'ok', ''];
+  return [mode || 'no signal', '', 'no signal'];
 }
 
 function draw(c, rx) {
   // The WebRTC player freezes on the last frame when its stream is republished, so reconnect it.
   if (rx.state === 'running' && c.since && c.since !== rx.since) setTimeout(() => { c.frame.src = c.src; }, 1500);
   if (rx.state === 'running') c.since = rx.since;
-  // A retune from elsewhere (API, RotorHazard, FPV Trackside) shows its own band, not one browsed here.
-  if (c.last && c.last.channel !== rx.channel) c.band = null;
   c.last = rx;
   const ch = pending.get(rx.id) || rx.channel;
-  const band = c.band || ch[0];
   c.ch.textContent = ch;
   c.mhz.textContent = `${rx.mhz} MHz`;
   const [label, cls, why] = status(rx);
   c.pill.textContent = label;
   c.pill.className = 'pill ' + cls;
   c.pill.title = why;
-  const mode = rx.mode || 'none';
-  c.mode.textContent = mode === 'digital' ? 'DIGITAL' : mode.toUpperCase();
-  c.mode.className = 'mode ' + mode;
-  if (c.bandSelect.value !== band) c.bandSelect.value = band;
-  const mhz = (bands.find(b => b.name === band) || bands[0]).mhz;
-  c.chanButtons.forEach((b, i) => {
-    b.innerHTML = `${band}${i + 1}<small>${mhz[i]}</small>`;
-    b.title = `Tune to ${band}${i + 1}, ${mhz[i]} MHz`;
-    b.classList.toggle('on', ch === band + (i + 1));
-  });
+  c.chanButtons.forEach((b, name) => b.classList.toggle('on', ch === name));
   c.analog.textContent = `video ${rx.analog_msps}`;
   c.analog.title = `Analog video at ${rx.analog_msps} MS/s; click to restart this receiver at ${rx.analog_msps === 20 ? 10 : 20}`;
   c.digital.textContent = `digital ${rx.digital_msps}`;
@@ -251,7 +240,6 @@ async function refresh() {
   const ids = new Set(list.map((rx) => rx.id));
   for (const [id, c] of cards) {
     if (!ids.has(id)) {
-      docker.unobserve(c.root);
       c.root.remove();
       cards.delete(id);
     }
