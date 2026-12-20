@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // wvrx-iq: one Wi-Fi adapter (RTL8812BU) as an IQ source on stdout, for the wvrx decoders.
 //
-//   wvrx-iq --freq R4|5800 [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S] [--max-backlog MS]
+//   wvrx-iq --freq R4|5800 [--rate 10|20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--seconds S] [--max-backlog MS]
 //           [--max-stall MS] [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] [--digital-start-gain DB] [--fast-attack]
 //   wvrx-iq --list
 //
@@ -179,7 +179,7 @@ double offset_for(int rate_sel) {
   return d > 7.5e6 ? d - 15e6 : d;
 }
 
-int rate_sel_of(double msps) { return msps > 30 ? 1 : 2; }
+int rate_sel_of(double msps) { return msps > 30 ? 1 : msps > 15 ? 2 : 3; }
 
 void control(Receiver &rx) {
   char line[256];
@@ -392,7 +392,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     else {
-      std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] "
+      std::fprintf(stderr, "usage: wvrx-iq --freq CHANNEL|MHZ [--rate 10|20|40] [--offset MHZ] [--gain DB | --agc] [--path a|b] [--bus N --port P] [--digital-offset MHZ] [--digital-level LOW,HIGH] [--digital-rate 20|40] "
                            "[--digital-start-gain DB] [--fast-attack] [--seconds S] [--max-backlog MS] [--max-stall MS] | --usb3 [--bus N --port P] | --list\n");
       return 2;
     }

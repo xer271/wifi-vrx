@@ -33,7 +33,10 @@ fn decode(raw: &[num_complex::Complex32], fs: f64, out: Option<&Path>, verbose: 
         t[2] += t2.elapsed();
         for fl in fields.drain(..) {
             if verbose {
-                println!("field {n}: {} parity {} locked {}/{}", fl.std.name, fl.parity, fl.locked, fl.std.lines);
+                println!(
+                    "field {n}: {} parity {} locked {}/{} clicks {} noise {:.2}",
+                    fl.std.name, fl.parity, fl.locked, fl.std.lines, fl.clicks, fl.noise
+                );
             }
             if let Some(dir) = out {
                 std::fs::create_dir_all(dir).unwrap();
