@@ -22,3 +22,26 @@ index f372c3a..5d13bde 100644
  #include "pk48.h"
  #include "stream88xx.h"
  #include "stream_cu.h"
+diff --git w/src/stream88xx.cpp w/src/stream88xx.cpp
+index c65248f..8a91e48 100644
+--- w/src/stream88xx.cpp
++++ w/src/stream88xx.cpp
+@@ -348,7 +348,17 @@ StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const Ban
+           bi.ship_us = static_cast<int32_t>(stamp[3] - stamp[2]) / 5.0;
+           bi.end_us = static_cast<int32_t>(stamp[3] - stamp[1]) / 5.0;
+           if (!_c.gapped && bi.end_us * 5 > budget5) { // gapped: the LA is stopped while a bank ships
+-            if (seq == 0 || ++late_run > max_late_run)
++#ifdef _WIN32
++            // Windows (WinUSB): the first bank ships one 40 MS/s period late every time (MEASURED: 222-255 us
++            // after due, both adapters, either chipset controller; 20 MS/s, with twice the period, never is), so
++            // bank 0 counts towards the late run like any other instead of failing the start outright.
++            constexpr bool kFirstMayBeLate = true;
++            if (seq == 0)
++              std::fprintf(stderr, "stream: bank 0 ended %.1f us after due\n", bi.end_us);
++#else
++            constexpr bool kFirstMayBeLate = false;
++#endif
++            if ((seq == 0 && !kFirstMayBeLate) || ++late_run > max_late_run)
+               throw std::runtime_error("deadline: bank " + std::to_string(seq) + " ended " +
+                                        std::to_string(bi.end_us) + " us after due");
+           } else {
