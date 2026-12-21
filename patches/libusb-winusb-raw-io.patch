@@ -1,0 +1,38 @@
+--- a/libusb/os/windows_winusb.c
++++ b/libusb/os/windows_winusb.c
+@@ -3306,6 +3306,25 @@
+ 	overlapped = get_transfer_priv_overlapped(itransfer);
+ 
+ 	if (IS_XFERIN(transfer)) {
++		/* wifi-vrx: RAW_IO for bulk-IN reads of whole 1 KiB multiples, so WinUSB hands every queued read straight
++		   to the host controller instead of one at a time. Without it an RTL8812BU streaming raw I/Q at 40 MS/s
++		   (~320 MB/s) falls behind from its first bank. RAW_IO needs reads that are multiples of the max packet
++		   size, so any other read turns it off again first. LIBUSB_WINUSB_RAW_IO=0 never turns it on. */
++		if (sub_api == SUB_API_WINUSB && transfer->type == LIBUSB_TRANSFER_TYPE_BULK) {
++			static int raw_allowed = -1;
++			if (raw_allowed < 0) {
++				const char *e = getenv("LIBUSB_WINUSB_RAW_IO");
++				raw_allowed = !(e && e[0] == '0');
++			}
++			UCHAR want = raw_allowed && transfer->length >= 1024 && transfer->length % 1024 == 0;
++			uint8_t *cur = &handle_priv->interface_handle[current_interface].raw_io[transfer->endpoint & 0x7f];
++			if (*cur != want) {
++				if (WinUSBX[sub_api].SetPipePolicy(winusb_handle, transfer->endpoint, RAW_IO, sizeof(UCHAR), &want))
++					*cur = want;
++				else
++					usbi_dbg(TRANSFER_CTX(transfer), "failed to set RAW_IO=%u for endpoint %02X", want, transfer->endpoint);
++			}
++		}
+ 		usbi_dbg(TRANSFER_CTX(transfer), "reading %d bytes", transfer->length);
+ 		ret = WinUSBX[sub_api].ReadPipe(winusb_handle, transfer->endpoint, transfer->buffer, transfer->length, NULL, overlapped);
+ 	} else {
+--- a/libusb/os/windows_common.h
++++ b/libusb/os/windows_common.h
+@@ -288,6 +288,7 @@
+ 		HANDLE dev_handle; // WinUSB needs an extra handle for the file
+ 		HANDLE api_handle; // used by the API to communicate with the device
+ 		uint8_t zlp[USB_MAXENDPOINTS]; // Current per-endpoint SHORT_PACKET_TERMINATE status (enum WINUSB_ZLP)
++		uint8_t raw_io[USB_MAXENDPOINTS]; // wifi-vrx: per-endpoint RAW_IO policy as last set (0 off, 1 on)
+ 	} interface_handle[USB_MAXINTERFACES];
+ 	int autoclaim_count[USB_MAXINTERFACES]; // For auto-release
+ };
