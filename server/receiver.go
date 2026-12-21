@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -440,9 +441,15 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 
 	// When any one exits, stop the rest.
 	done := make(chan error, len(cmds))
+	type exit struct {
+		name string
+		err  error
+	}
+	exits := make(chan exit, len(cmds))
 	for _, c := range cmds {
 		go func() {
 			err := c.Wait()
+			exits <- exit{filepath.Base(c.Path), err}
 			if err != nil {
 				err = fmt.Errorf("%s: %v", c.Path, err)
 			}
@@ -450,6 +457,13 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 		}()
 	}
 	first := <-done
+	// The first to exit is the cause; the rest were stopped because of it. Log it even after a clean exit, which
+	// otherwise shows only as "pipeline ended".
+	if e := <-exits; e.err == nil {
+		log.Printf("%s: %s exited first (status 0)", r.ID, e.name)
+	} else {
+		log.Printf("%s: %s exited first: %v", r.ID, e.name, e.err)
+	}
 	cancel()
 	for range len(cmds) - 1 {
 		<-done
