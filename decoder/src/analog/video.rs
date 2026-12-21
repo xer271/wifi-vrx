@@ -16,7 +16,9 @@ pub struct Standard {
     pub active_width: f64,
     pub lines: usize,
     /// Lines from the first line with a broad pulse to the first active line, for a field whose broad pulses start
-    /// on a line boundary, and for one whose start mid-line.
+    /// on a line boundary (parity 0), and for one whose start mid-line (parity 1). The mid-line field's count starts
+    /// half a line before its vsync, so these are chosen to put its rows half a line below parity 0's: post weaves
+    /// parity 0 on even rows and parity 1 on odd ones.
     pub skip: [usize; 2],
     /// Sync depth as a fraction of black to white.
     pub sync: f32,
@@ -44,7 +46,8 @@ pub const NTSC: Standard = Standard {
     active_start: 122.0 / 13.5,
     active_width: 720.0 / 13.5,
     lines: 240,
-    skip: [17, 17],
+    // Line 21 and line 284, which sits half a line below it.
+    skip: [17, 18],
     sync: 0.4,
     porch: (5.4, 5.4 + 10.0 / 3.579_545),
     fsc: Some(3_579_545.45),
@@ -576,10 +579,11 @@ fn hsync_near(hsync: (usize, usize), v: &[f32], s: f32, mid: f32, pred: f64, per
 mod tests {
     use super::*;
 
-    /// NTSC colour bars as the discriminator would give them (MHz, 3 MHz from blanking to white), at rate.
-    fn bars(rate: Rate, seconds: f64) -> Vec<f32> {
+    /// NTSC as the discriminator would give it (MHz, 3 MHz from blanking to white), at rate. picture gives the active
+    /// picture's IRE from the time into the line, the line's place in the interlaced frame (0 to 524, top down: a
+    /// field's lines on every other place) and the subcarrier's phase.
+    fn ntsc(rate: Rate, seconds: f64, picture: impl Fn(f64, usize, f64) -> f64) -> Vec<f32> {
         let (fs, h, fsc) = (rate.fs(), 63.555_556e-6, 3_579_545.45);
-        let rgb = [(0.75, 0.75, 0.75), (0.75, 0.75, 0.0), (0.0, 0.75, 0.75), (0.0, 0.75, 0.0), (0.75, 0.0, 0.75), (0.75, 0.0, 0.0), (0.0, 0.0, 0.75)];
         (0..(fs * seconds) as usize)
             .map(|k| {
                 let t = k as f64 / fs;
@@ -592,15 +596,24 @@ mod tests {
                 } else if (5.3e-6..7.8e-6).contains(&tl) {
                     -20.0 * w.sin()
                 } else if (9.4e-6..62e-6).contains(&tl) {
-                    let (r, g, b) = rgb[((tl - 9.4e-6) / 52.6e-6 * 7.0) as usize];
-                    let y = 0.299 * r + 0.587 * g + 0.114 * b;
-                    7.5 + 92.5 * y + 92.5 * (0.492 * (b - y) * w.sin() + 0.877 * (r - y) * w.cos())
+                    // Field 1's lines start on whole half-lines 0, 2, ... and field 2's half a line on, from 525.
+                    picture(tl, (half & !1) % 525, w)
                 } else {
                     0.0
                 };
                 (0.03 * ire) as f32
             })
             .collect()
+    }
+
+    /// NTSC colour bars.
+    fn bars(rate: Rate, seconds: f64) -> Vec<f32> {
+        let rgb = [(0.75, 0.75, 0.75), (0.75, 0.75, 0.0), (0.0, 0.75, 0.75), (0.0, 0.75, 0.0), (0.75, 0.0, 0.75), (0.75, 0.0, 0.0), (0.0, 0.0, 0.75)];
+        ntsc(rate, seconds, |tl, _, w| {
+            let (r, g, b) = rgb[((tl - 9.4e-6) / 52.6e-6 * 7.0) as usize];
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            7.5 + 92.5 * y + 92.5 * (0.492 * (b - y) * w.sin() + 0.877 * (r - y) * w.cos())
+        })
     }
 
     #[test]
@@ -619,6 +632,37 @@ mod tests {
             let (row, col) = (120, 720 * 3 / 14);
             assert!(f.y[row * 720 + col] > 150, "{rate:?}: Y {}", f.y[row * 720 + col]);
             assert!(f.cb[row * 360 + col / 2] < 100, "{rate:?}: Cb {}", f.cb[row * 360 + col / 2]);
+        }
+    }
+
+    /// Two fields of a still picture, woven by post, put every line where it was sent: down a vertical ramp, each row
+    /// is a step brighter than the one above.
+    #[test]
+    fn fields_weave_in_scan_order() {
+        // Grey, 1.4 IRE (3.4 Y levels) a place, rising down the frame and starting again every 64 places.
+        let x = ntsc(Rate::MS10, 0.2, |_, place, _| 10.0 + 1.4 * (place % 64) as f64);
+        let (mut dec, mut fields) = (Decoder::new(Rate::MS10), vec![]);
+        for c in x.chunks(20_000) {
+            dec.push(c, &mut fields);
+        }
+        let n = fields.len();
+        assert!(n >= 8, "{n} fields");
+        let mut post = super::super::post::Post::new();
+        post.tnr = false;
+        let mut frame = None;
+        for f in fields.drain(n - 3..n - 1) {
+            frame = Some(post.frame(f));
+        }
+        let frame = frame.unwrap();
+        let col: Vec<i32> = (0..frame.height).map(|r| frame.data[r * WIDTH + WIDTH / 2] as i32).collect();
+        // Each step is about +3.4. The restarts drop by about 200, and the row after one is a neighbour's. Fields
+        // woven out of order give each row twice.
+        let d: Vec<i32> = col.windows(2).map(|w| w[1] - w[0]).collect();
+        for r in 1..d.len() {
+            if d[r] < -100 || d[r - 1] < -100 {
+                continue;
+            }
+            assert!(d[r] >= 1, "rows {r} to {}: {} then {}", r + 1, col[r], col[r + 1]);
         }
     }
 }
