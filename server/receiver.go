@@ -472,7 +472,7 @@ func (r *receiver) runFake(ctx context.Context, cfg config) error {
 	r.mu.Unlock()
 	_, mhz, _ := channelMHz(ch)
 	label := fmt.Sprintf("%s  %s  %d MHz  (fake)", r.ID, ch, mhz)
-	src := fmt.Sprintf("testsrc2=size=%dx%d:rate=%d,drawtext=text='%s':fontsize=36:fontcolor=white:box=1:boxcolor=black@0.6:x=24:y=24", videoWidth, videoHeight, videoRate, label)
+	src := fmt.Sprintf("testsrc2=size=%dx%d:rate=%d,drawtext=text='%s':fontsize=36:fontcolor=white:box=1:boxcolor=black@0.6:x=24:y=24"+drawtextFont(), videoWidth, videoHeight, videoRate, label)
 	enc := r.encoder(ctx, cfg, "-re", "-f", "lavfi", "-i", src)
 	enc.Stderr = os.Stderr
 	if err := enc.Start(); err != nil {

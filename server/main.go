@@ -49,6 +49,7 @@ func main() {
 		log.Fatalf("unknown -encoder %q: videotoolbox, qsv, nvenc, amf or x264", *encoder)
 	}
 
+	killChildrenOnExit()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate, Encoder: *encoder, QoS: *qos,

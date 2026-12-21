@@ -17,3 +17,9 @@ func passFieldStream(c *exec.Cmd, w *os.File) {
 	c.ExtraFiles = append(c.ExtraFiles, w)
 	c.Env = append(c.Env, "WVRX_FIELD_FD="+strconv.Itoa(2+len(c.ExtraFiles)))
 }
+
+// drawtextFont is empty: ffmpeg's drawtext finds a font through fontconfig.
+func drawtextFont() string { return "" }
+
+// killChildrenOnExit does nothing here: children get SIGTERM on a clean exit.
+func killChildrenOnExit() {}
