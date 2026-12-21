@@ -565,6 +565,7 @@ int main(int argc, char **argv) {
   });
   std::thread ctl(control, std::ref(rx));
   ctl.detach();
+  int exit_code = 0;
   const auto t0 = std::chrono::steady_clock::now();
   auto next_status = t0;
   std::vector<int16_t> out(kBank / 8 * 2);
@@ -613,8 +614,13 @@ int main(int argc, char **argv) {
                    st.centre_hz, st.fs, rx.settings().gain_db, level, backlog_max * 1e3, st.error.c_str());
       backlog_max = 0;
       next_status += std::chrono::seconds(1);
-      if (st.state == RxState::Lost || st.state == RxState::Error)
+      if (st.state == RxState::Lost || st.state == RxState::Error) {
+        // A supervisor must not take this for a clean end: say why, and exit non-zero.
+        std::fprintf(stderr, "{\"ev\":\"exit\",\"state\":\"%s\",\"why\":\"%s\"}\n", rx_state_name(st.state),
+                     st.error.c_str());
+        exit_code = 4;
         break;
+      }
     }
     const uint64_t t = tail.load(std::memory_order_relaxed);
     if (t == head.load(std::memory_order_acquire)) {
@@ -702,5 +708,5 @@ int main(int argc, char **argv) {
   quit = true;
   rx.stop();
   rx.close();
-  return 0;
+  return exit_code;
 }

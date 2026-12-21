@@ -52,7 +52,7 @@ func main() {
 	killChildrenOnExit()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := config{IQ: *iq, Live: *live, FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate, Encoder: *encoder, QoS: *qos,
+	cfg := config{IQ: *iq, Live: pickLive(*live), FFmpeg: *ffmpeg, RTSPPort: *rtspPort, Bitrate: *bitrate, Encoder: *encoder, QoS: *qos,
 		DigitalRate: *digitalRate, IQArgs: iqArgs(*digitalOffset, *digitalLevel, *digitalStartGain, *fastAttack)}
 	if *replay != "" {
 		cfg.Replay = append(append([]string{*replayBin}, strings.Split(*replay, ",")...), "--half", "--loop")
