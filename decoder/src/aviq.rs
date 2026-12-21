@@ -93,7 +93,7 @@ pub fn write_frame(w: &mut impl Write, h: &Header, iq: &[C32]) -> io::Result<()>
 }
 
 /// The host clock wvrx-iq stamps banks with: CLOCK_UPTIME_RAW on macOS (the clock AVFoundation and the lap timer use),
-/// CLOCK_MONOTONIC_RAW elsewhere, in µs.
+/// QueryPerformanceCounter on Windows, CLOCK_MONOTONIC_RAW elsewhere, in µs.
 pub fn host_now_us() -> u64 {
     #[cfg(target_os = "macos")]
     {
@@ -104,7 +104,25 @@ pub fn host_now_us() -> u64 {
         // SAFETY: a plain libc call.
         unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn QueryPerformanceCounter(count: *mut i64) -> i32;
+            fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+        }
+        let (mut c, mut f) = (0i64, 0i64);
+        // SAFETY: both are valid out pointers.
+        unsafe {
+            QueryPerformanceCounter(&mut c);
+            QueryPerformanceFrequency(&mut f);
+        }
+        if f <= 0 {
+            return 0;
+        }
+        // Split so the product stays inside i64 for any uptime.
+        (c / f) as u64 * 1_000_000 + ((c % f) as u64 * 1_000_000) / f as u64
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         #[repr(C)]
         struct Timespec {

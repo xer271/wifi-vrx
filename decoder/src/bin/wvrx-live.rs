@@ -6,7 +6,8 @@
 //! wvrx-iq, and the digital video decoder takes over until its lock is lost. WVRX_VIDEO_RATE=20 runs the analog video after
 //! the discriminator at 20 MS/s instead of 10.
 //!
-//! WVRX_FIELD_FD=N also writes every analog field on that file descriptor, for recording: 720x480 NV12 with the host time
+//! WVRX_FIELD_FD=N (WVRX_FIELD_HANDLE=N on Windows, an inherited pipe handle) also writes every analog field on that
+//! file descriptor, for recording: 720x480 NV12 with the host time
 //! where the field ended and its lock (see wvrx::fields). Banks lost before a bank (a gap in AVIQ seq) are filled with
 //! flat signal there, so the line clock runs on through them and the field count follows the signal's time.
 //!
@@ -330,10 +331,7 @@ struct FieldOut {
 
 impl FieldOut {
     fn from_env(video_fs: f64) -> Option<Self> {
-        use std::os::fd::FromRawFd;
-        let fd: i32 = std::env::var("WVRX_FIELD_FD").ok()?.parse().ok()?;
-        // SAFETY: the parent opened this descriptor for us and nothing else here uses it.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut file = field_file()?;
         let (tx, rx) = sync_channel::<Vec<u8>>(8);
         let (free_tx, free) = channel();
         std::thread::spawn(move || {
@@ -392,4 +390,22 @@ impl FieldOut {
         let n = std::mem::take(&mut self.sent);
         (n, self.dropped, self.filled)
     }
+}
+
+/// The recording stream's file: a descriptor from WVRX_FIELD_FD, or on Windows an inherited handle from
+/// WVRX_FIELD_HANDLE (Windows passes no descriptors past 2 to a child).
+#[cfg(unix)]
+fn field_file() -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let fd: i32 = std::env::var("WVRX_FIELD_FD").ok()?.parse().ok()?;
+    // SAFETY: the parent opened this descriptor for us and nothing else here uses it.
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(windows)]
+fn field_file() -> Option<std::fs::File> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    let h: usize = std::env::var("WVRX_FIELD_HANDLE").ok()?.parse().ok()?;
+    // SAFETY: the parent made this handle inheritable for us and nothing else here uses it.
+    Some(unsafe { std::fs::File::from_raw_handle(h as RawHandle) })
 }

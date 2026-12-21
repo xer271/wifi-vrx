@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -251,7 +250,7 @@ func (r *receiver) halt() {
 
 func command(ctx context.Context, name string, args ...string) *exec.Cmd {
 	c := exec.CommandContext(ctx, name, args...)
-	c.Cancel = func() error { return c.Process.Signal(syscall.SIGTERM) }
+	c.Cancel = func() error { return terminate(c.Process) }
 	c.WaitDelay = 3 * time.Second
 	return c
 }
@@ -268,6 +267,20 @@ var encoders = map[string]func(bitrate string) []string{
 	"videotoolbox": func(b string) []string {
 		return []string{"-vf", "format=nv12",
 			"-c:v", "h264_videotoolbox", "-realtime", "1", "-prio_speed", "1", "-flags", "+low_delay", "-profile:v", "baseline", "-b:v", b, "-g", "60", "-bf", "0"}
+	},
+	// Hardware encoders for Windows and Linux PCs: Intel Quick Sync, NVIDIA NVENC and AMD AMF, each set for low
+	// latency with no B-frames, as above.
+	"qsv": func(b string) []string {
+		return []string{"-vf", "format=nv12",
+			"-c:v", "h264_qsv", "-preset", "veryfast", "-low_power", "1", "-async_depth", "1", "-profile:v", "baseline", "-b:v", b, "-maxrate", b, "-g", "60", "-bf", "0"}
+	},
+	"nvenc": func(b string) []string {
+		return []string{"-vf", "format=nv12",
+			"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-profile:v", "baseline", "-b:v", b, "-maxrate", b, "-g", "60", "-bf", "0"}
+	},
+	"amf": func(b string) []string {
+		return []string{"-vf", "format=nv12",
+			"-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-profile:v", "main", "-b:v", b, "-maxrate", b, "-g", "60", "-bf", "0"}
 	},
 	// x264 on the CPU, for Linux: ultrafast with zerolatency (no lookahead, no frame threads' delay), one frame
 	// of VBV so the rate holds per frame.
@@ -365,16 +378,15 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 	for _, c := range []*exec.Cmd{iq, live} {
 		c.Env = append(os.Environ(), "WVRX_QOS="+cfg.QoS, "WVRX_DIGITAL_RATE="+digital, "WVRX_VIDEO_RATE="+strconv.Itoa(analog))
 	}
-	var fieldsR *os.File
+	var fieldsR, fieldsW *os.File
 	if r.fields != nil {
-		fr, fieldsW, err := os.Pipe()
+		fr, fw, err := os.Pipe()
 		if err != nil {
 			return err
 		}
-		fieldsR = fr
+		fieldsR, fieldsW = fr, fw
 		defer fieldsR.Close()
-		live.ExtraFiles = []*os.File{fieldsW}
-		live.Env = append(live.Env, "WVRX_FIELD_FD=3")
+		passFieldStream(live, fieldsW)
 		defer fieldsW.Close()
 	}
 	enc := r.encoder(ctx, cfg, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", fmt.Sprintf("%dx%d", videoWidth, videoHeight), "-framerate", strconv.Itoa(videoRate), "-i", "pipe:0")
@@ -403,8 +415,10 @@ func (r *receiver) runAdapter(ctx context.Context, cfg config) error {
 		}
 	}
 	// The children hold their own ends now.
-	for _, f := range append([]*os.File{iqOut, liveIn, liveOut, encIn}, live.ExtraFiles...) {
-		f.Close()
+	for _, f := range []*os.File{iqOut, liveIn, liveOut, encIn, fieldsW} {
+		if f != nil {
+			f.Close()
+		}
 	}
 	if fieldsR != nil {
 		go func() { logFieldEnd(r.ID, r.fields.readFields(fieldsR)) }()

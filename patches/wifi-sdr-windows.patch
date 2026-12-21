@@ -1,0 +1,24 @@
+diff --git w/src/recording.cpp w/src/recording.cpp
+index f372c3a..5d13bde 100644
+--- w/src/recording.cpp
++++ w/src/recording.cpp
+@@ -13,6 +13,19 @@
+ #include <stdexcept>
+ #include <system_error>
+ 
++#ifdef _WIN32
++// MinGW has open/write/close/ftruncate; the rest of the POSIX calls this file uses map onto the CRT. Files open
++// binary (no newline translation) and uninheritable, as O_CLOEXEC asks elsewhere.
++#include <io.h>
++#undef O_CLOEXEC
++#define O_CLOEXEC (O_BINARY | O_NOINHERIT)
++#ifndef O_DIRECTORY
++#define O_DIRECTORY 0 // opening a directory fails on Windows, so its fsync is skipped
++#endif
++static inline int fsync(int fd) { return _commit(fd); }
++static inline struct tm *gmtime_r(const time_t *t, struct tm *out) { return gmtime_s(out, t) == 0 ? out : nullptr; }
++#endif
++
+ #include "pk48.h"
+ #include "stream88xx.h"
+ #include "stream_cu.h"

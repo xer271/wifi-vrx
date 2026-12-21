@@ -9,8 +9,8 @@
 // f64 shift_hz, u64 host_us; little-endian) and then the samples as int16 I, Q (the 12-bit values, unscaled). flags
 // bit 0: a bank was dropped before this one. seq counts every bank, lost ones too, so a gap says how many were lost.
 // shift_hz: the requested frequency less the hardware centre, which the consumer mixes to 0 Hz. gen changes when the
-// stream restarts (reset any lock). host_us: when the bank reached the host, CLOCK_UPTIME_RAW (macOS) or
-// CLOCK_MONOTONIC_RAW in µs.
+// stream restarts (reset any lock). host_us: when the bank reached the host, CLOCK_UPTIME_RAW (macOS),
+// QueryPerformanceCounter (Windows) or CLOCK_MONOTONIC_RAW in µs.
 // stdin, one command a line: "freq MHZ", "gain DB", "agc", "auto" (host gain control, the default), "rate 20|40",
 // "mode digital" (--digital-rate, default 40 MS/s, the digital video centre offset and level) or "mode analog" (back). stderr: a JSON status line a second.
 // Host gain control measures the level every 4,000,000 words (100 ms at 40 MS/s, 200 ms at analog's 20) and steps
@@ -35,13 +35,21 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#else
 #include <poll.h>
 #include <sys/wait.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <pthread/qos.h>
 #endif
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <vector>
 
 #include <libusb.h>
@@ -84,8 +92,15 @@ static_assert(sizeof(Header) == 48);
 
 // The clock the lap timer stamps video and RSSI with, so a bank's time lines up with both.
 uint64_t host_now_us() {
-#ifdef __APPLE__
+#if defined(__APPLE__)
   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+#elif defined(_WIN32)
+  LARGE_INTEGER c, f;
+  QueryPerformanceCounter(&c);
+  QueryPerformanceFrequency(&f);
+  if (f.QuadPart <= 0)
+    return 0;
+  return uint64_t(c.QuadPart / f.QuadPart) * 1000000 + uint64_t(c.QuadPart % f.QuadPart) * 1000000 / uint64_t(f.QuadPart);
 #else
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
@@ -110,7 +125,11 @@ std::condition_variable cv;
 bool write_all(const void *p, size_t n) {
   auto *b = static_cast<const uint8_t *>(p);
   while (n) {
+#ifdef _WIN32
+    const int w = ::_write(1, b, static_cast<unsigned>(std::min<size_t>(n, 1u << 30)));
+#else
     const ssize_t w = ::write(1, b, n);
+#endif
     if (w <= 0)
       return false;
     b += w;
@@ -248,6 +267,62 @@ std::vector<Adapter> adapters() {
 // libusb_exit deadlocks on macOS when the device detaches during it, which the switch makes it do; so the request
 // runs in a child that is killed once it has answered. The child execs a fresh wvrx-iq, since macOS forbids
 // CoreFoundation (which libusb has already used here) after a bare fork.
+#ifdef _WIN32
+// Windows: the same request in a child (a fresh wvrx-iq), which is killed once it has answered or after 5 s.
+Usb3Switch switch_usb3(int bus, const std::string &port, std::string &why) {
+  char self[4096];
+  const DWORD len = GetModuleFileNameA(nullptr, self, sizeof self);
+  if (len == 0 || len >= sizeof self)
+    return Usb3Switch::Failed;
+  SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+  HANDLE rd = nullptr, wr = nullptr;
+  if (!CreatePipe(&rd, &wr, &sa, 0))
+    return Usb3Switch::Failed;
+  SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+  std::string cmd = std::string("\"") + self + "\" --usb3-request " + std::to_string(bus) + " \"" + port + "\"";
+  STARTUPINFOA si{};
+  si.cb = sizeof si;
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  si.hStdOutput = wr;
+  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  PROCESS_INFORMATION pi{};
+  const bool started = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  CloseHandle(wr);
+  char buf[512];
+  DWORD n = 0;
+  bool got = false;
+  if (started) {
+    // The child writes its answer once and exits; wait for either, then read what is there.
+    for (int i = 0; i < 100 && !got; i++) {
+      DWORD avail = 0;
+      if (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0)
+        got = ReadFile(rd, buf, sizeof buf - 1, &n, nullptr) && n > 0;
+      else if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+        got = PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0 &&
+              ReadFile(rd, buf, sizeof buf - 1, &n, nullptr) && n > 0;
+        break;
+      }
+    }
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 2000);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+  }
+  CloseHandle(rd);
+  if (!got) {
+    const auto all = adapters();
+    const bool gone = std::none_of(all.begin(), all.end(), [&](const Adapter &a) { return a.bus == bus && a.port == port && !a.superspeed; });
+    why = gone ? "no answer, but it left USB 2" : "no answer";
+    return started && gone ? Usb3Switch::Requested : Usb3Switch::Failed;
+  }
+  buf[n] = 0;
+  char *rest = nullptr;
+  const long r = std::strtol(buf, &rest, 10);
+  why = *rest ? rest + 1 : "";
+  return static_cast<Usb3Switch>(r);
+}
+#else
 Usb3Switch switch_usb3(int bus, const std::string &port, std::string &why) {
   char self[4096];
   int fd[2];
@@ -293,6 +368,7 @@ Usb3Switch switch_usb3(int bus, const std::string &port, std::string &why) {
   why = *rest ? rest + 1 : "";
   return static_cast<Usb3Switch>(r);
 }
+#endif
 
 // The adapter to use, switched to USB 3 first: a cold-plugged one enumerates at USB 2, too slow for 20 MS/s.
 bool pick(int &bus, std::string &port) {
@@ -323,8 +399,24 @@ bool pick(int &bus, std::string &port) {
 } // namespace
 
 // QoS class from WVRX_QOS (interactive by default, default, utility, background); later threads inherit it.
-// macOS only: Linux has no QoS classes, and its scheduler keeps the process on the cores it chooses.
-#ifndef __APPLE__
+// macOS QoS classes; on Windows interactive raises the thread priority so the stream keeps up beside OBS, and
+// utility or background lower it. Linux has no QoS classes, and its scheduler keeps the process on the cores it chooses.
+#if defined(_WIN32)
+static void set_qos() {
+  const char *e = std::getenv("WVRX_QOS");
+  const std::string q = e ? e : "";
+  int prio;
+  if (q.empty() || q == "interactive")
+    prio = THREAD_PRIORITY_HIGHEST;
+  else if (q == "utility")
+    prio = THREAD_PRIORITY_BELOW_NORMAL;
+  else if (q == "background")
+    prio = THREAD_PRIORITY_LOWEST;
+  else
+    return;
+  SetThreadPriority(GetCurrentThread(), prio);
+}
+#elif !defined(__APPLE__)
 static void set_qos() {}
 #else
 static void set_qos() {
@@ -344,7 +436,12 @@ static void set_qos() {
 #endif
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  // Binary stdout: no newline translation in the IQ stream.
+  _setmode(1, _O_BINARY);
+#else
   std::signal(SIGPIPE, SIG_IGN);
+#endif
   std::signal(SIGINT, [](int) { stop_req = 1; });
   std::signal(SIGTERM, [](int) { stop_req = 1; });
   set_qos();
@@ -355,7 +452,11 @@ int main(int argc, char **argv) {
     std::string w;
     const Usb3Switch r = request_usb3(kPid8812bu, std::atoi(argv[2]), argv[3], &w);
     const std::string msg = std::to_string(static_cast<int>(r)) + " " + w;
+#ifdef _WIN32
+    (void)!_write(1, msg.data(), static_cast<unsigned>(msg.size()));
+#else
     (void)!write(1, msg.data(), msg.size());
+#endif
     _exit(0);
   }
   set.rate_sel = 2;
@@ -408,7 +509,11 @@ int main(int argc, char **argv) {
       }
     return 3;
   }
+#ifdef _WIN32
+  if (_isatty(1)) {
+#else
   if (isatty(1)) {
+#endif
     std::fprintf(stderr, "wvrx-iq writes binary IQ; pipe it into wvrx-live\n");
     return 2;
   }

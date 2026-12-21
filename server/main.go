@@ -31,7 +31,7 @@ func main() {
 	webrtcPort := flag.Int("webrtc", 8889, "WebRTC (web player) port")
 	webrtcUDP := flag.Int("webrtc-udp", 8189, "WebRTC media UDP port (another server on this Mac needs its own)")
 	bitrate := flag.String("bitrate", "6M", "H.264 bitrate per receiver")
-	encoder := flag.String("encoder", defaultEncoder(), "H.264 encoder: videotoolbox (macOS) or x264 (CPU)")
+	encoder := flag.String("encoder", defaultEncoder(), "H.264 encoder: videotoolbox (macOS), qsv (Intel), nvenc (NVIDIA), amf (AMD) or x264 (CPU)")
 	qos := flag.String("qos", "interactive", "macOS QoS class for wvrx-iq and wvrx-live: interactive (performance cores), default, utility or background")
 	digitalOffset := flag.String("digital-offset", "0", "Digital video: MHz between the adapter's centre and the carrier, passed to wvrx-iq")
 	digitalLevel := flag.String("digital-level", "450,900", "Digital video: the I/Q level range wvrx-iq's gain control holds, LOW,HIGH")
@@ -46,7 +46,7 @@ func main() {
 	ts := flag.String("trackside", "", "FPV Trackside to follow, e.g. http://localhost:8080: receivers tune to the selected race's channels")
 	flag.Parse()
 	if _, ok := encoders[*encoder]; !ok {
-		log.Fatalf("unknown -encoder %q: videotoolbox or x264", *encoder)
+		log.Fatalf("unknown -encoder %q: videotoolbox, qsv, nvenc, amf or x264", *encoder)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

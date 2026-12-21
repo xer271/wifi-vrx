@@ -26,6 +26,24 @@ pub fn from_env() {
             eprintln!("qos: pthread_set_qos_class_self_np returned {r}");
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows has no QoS classes; interactive raises the thread's priority so the decoder keeps up while OBS and
+    // the rest of a race PC compete for the CPU, and utility or background lower it.
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        let prio = match class {
+            0x21 => 2,  // THREAD_PRIORITY_HIGHEST
+            0x11 => -1, // THREAD_PRIORITY_BELOW_NORMAL
+            _ => -2,    // THREAD_PRIORITY_LOWEST
+        };
+        // SAFETY: plain Win32 calls on the current thread's pseudo-handle.
+        if unsafe { SetThreadPriority(GetCurrentThread(), prio) } == 0 {
+            eprintln!("qos: SetThreadPriority failed");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = class;
 }
