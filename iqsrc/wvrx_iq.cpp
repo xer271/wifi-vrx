@@ -439,6 +439,9 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
   // Binary stdout: no newline translation in the IQ stream.
   _setmode(1, _O_BINARY);
+  // The MSVCRT buffers stderr when it is a pipe, which held status lines back for seconds and cut them off at a
+  // restart; the server reads them as they come.
+  setvbuf(stderr, nullptr, _IONBF, 0);
 #else
   std::signal(SIGPIPE, SIG_IGN);
 #endif
